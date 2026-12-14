@@ -3,6 +3,8 @@
 支持 **视频 / 网页 / 场景动画 / 图片** 四类动态壁纸，壁纸嵌在桌面图标之下（WorkerW/Progman 层级），
 图标、右键菜单、任务栏照常使用。可直接导入 Wallpaper Engine 的视频类与网页类工程。
 
+![LumaWall 中文壁纸库与八款内置场景](docs/ui/library-zh.png)
+
 技术栈：Tauri 2（Rust + WebView2）+ React 19 + Tailwind 4 + 自研 WebGL/Canvas 场景引擎。
 
 ---
@@ -56,8 +58,9 @@
 
 默认跟随 WebView 的系统语言偏好，依次匹配支持的语言。中文繁体地区（台湾、香港、澳门）及 Hant 使用繁體中文，找不到受支持的语言时显示英文。手动选择保存在本机 WebView 的 lumawall.language 中。切换立即更新控制面板与托盘菜单。内置场景的默认名称随语言显示，自定义名称和原文件路径保持原样。
 
-![英文壁纸库](docs/languages/library.png)
-![日语设置](docs/languages/jp.png)
+| 英文壁纸库 | 日语设置 |
+| --- | --- |
+| ![英文壁纸库](docs/languages/library-en.png) | ![日语设置](docs/languages/settings-ja.png) |
 
 开发时在 src/lib/messages.json 维护词表，键为简体中文原文，数组依次为繁体中文、英文、日文。动态参数使用 {0}、{1} 等占位符。通过 node scripts/check-i18n.mjs 校验译文、占位符、界面调用和托盘词条。增加语言时同步更新 src/lib/i18n.ts 和 src-tauri/src/lib.rs 中的语言映射。
 
