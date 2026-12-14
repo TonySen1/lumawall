@@ -61,6 +61,7 @@ fn new_base(kind: &str, name: &str, source: String) -> Wallpaper {
         accent: Some(accent),
         has_preview: false,
         missing: false,
+        web_props: serde_json::Map::new(),
     }
 }
 
@@ -128,15 +129,7 @@ fn from_project_json(dir: &Path, project_file: &Path) -> Result<Imported, String
         .and_then(|v| v.as_str())
         .and_then(|p| resolve_inside_dir(dir, p))
         .filter(|p| p.is_file())
-        .or_else(|| {
-            for candidate in ["preview.jpg", "preview.png", "preview.webp", "preview.gif"] {
-                let p = dir.join(candidate);
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-            None
-        });
+        .or_else(|| find_fallback_preview(dir));
 
     let mut source_path = content_path.clone();
     if source_path.as_ref().map(|p| !p.exists()).unwrap_or(true) {
@@ -188,6 +181,33 @@ fn from_project_json(dir: &Path, project_file: &Path) -> Result<Imported, String
         wallpaper: wp,
         preview,
     })
+}
+
+fn find_fallback_preview(dir: &Path) -> Option<PathBuf> {
+    for stem in ["preview", "thumbnail", "cover", "thumb"] {
+        for ext in ["jpg", "jpeg", "png", "webp", "gif"] {
+            let p = dir.join(format!("{stem}.{ext}"));
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let thumbs_dir = dir.join("thumbs");
+    if thumbs_dir.is_dir() {
+        let mut pics: Vec<PathBuf> = std::fs::read_dir(&thumbs_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && IMAGE_EXT.contains(&ext_of(p).as_str()))
+            .collect();
+        pics.sort();
+        if let Some(first) = pics.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
 }
 
 fn guess_content(dir: &Path) -> Option<PathBuf> {
@@ -242,9 +262,13 @@ pub fn import(path: &str) -> Result<Imported, String> {
                 let mut w = new_base("web", &file_stem(&p), html.to_string_lossy().to_string());
                 w.web_root = Some(root);
                 w.tags = vec!["网页".into()];
+                let preview = find_fallback_preview(&p);
+                if preview.is_some() {
+                    w.has_preview = true;
+                }
                 return Ok(Imported {
                     wallpaper: w,
-                    preview: None,
+                    preview,
                 });
             }
             let mut w = new_base("video", &file_stem(&p), html.to_string_lossy().to_string());
@@ -310,4 +334,457 @@ pub fn new_url_wallpaper(url: &str) -> Wallpaper {
     w.web_root = None;
     w.scene = None as Option<SceneConfig>;
     w
+}
+
+#[derive(serde::Serialize, Clone, Debug, PartialEq)]
+pub struct WePropertyOption {
+    pub label: String,
+    pub value: serde_json::Value,
+    #[serde(default)]
+    pub localized_label: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(serde::Serialize, Clone, Debug, PartialEq)]
+pub struct WeProperty {
+    pub key: String,
+    #[serde(rename = "type")]
+    pub prop_type: String,
+    pub text: String,
+    #[serde(default)]
+    pub localized_text: std::collections::BTreeMap<String, String>,
+    pub value: serde_json::Value,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub step: Option<f64>,
+    pub precision: Option<u32>,
+    pub options: Vec<WePropertyOption>,
+    pub order: i64,
+}
+
+fn find_project_json(wp: &Wallpaper) -> Option<PathBuf> {
+    if wp.kind != "web" {
+        return None;
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(root) = &wp.web_root {
+        let p = PathBuf::from(root);
+        dirs.push(p.clone());
+        if let Some(parent) = p.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    if let Some(parent) = Path::new(&wp.source).parent() {
+        dirs.push(parent.to_path_buf());
+        if let Some(grand) = parent.parent() {
+            dirs.push(grand.to_path_buf());
+        }
+    }
+    for d in dirs {
+        let candidate = d.join("project.json");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn strip_simple_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn map_we_locale(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "zh-chs" | "zh-cn" | "zh_cn" => Some("zh-CN"),
+        "zh-cht" | "zh-tw" | "zh_tw" | "zh-hk" | "zh_hk" => Some("zh-TW"),
+        "en-us" | "en-gb" | "en_us" | "en_gb" | "en" => Some("en"),
+        "ja-jp" | "ja_jp" | "ja" => Some("ja"),
+        _ => None,
+    }
+}
+
+fn collect_localization_tables(
+    json: &Value,
+) -> Vec<(&'static str, &serde_json::Map<String, Value>)> {
+    let Some(loc) = json
+        .get("general")
+        .and_then(|g| g.get("localization"))
+        .and_then(|l| l.as_object())
+    else {
+        return Vec::new();
+    };
+    let mut tables = Vec::new();
+    for (lang, val) in loc {
+        if let (Some(mapped), Some(map)) = (map_we_locale(lang), val.as_object()) {
+            tables.push((mapped, map));
+        }
+    }
+    tables
+}
+
+fn resolve_localization_map(
+    tables: &[(&'static str, &serde_json::Map<String, Value>)],
+    raw_key: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for (lang, map) in tables {
+        if let Some(s) = map.get(raw_key).and_then(|v| v.as_str()) {
+            let cleaned = strip_simple_html(s);
+            if !cleaned.is_empty() {
+                out.insert((*lang).to_string(), cleaned);
+            }
+        }
+    }
+    out
+}
+
+fn parse_we_properties_from_json(json: &Value) -> Vec<WeProperty> {
+    let Some(props) = json
+        .get("general")
+        .and_then(|g| g.get("properties"))
+        .and_then(|p| p.as_object())
+    else {
+        return Vec::new();
+    };
+    let loc_tables = collect_localization_tables(json);
+
+    let mut items: Vec<(i64, i64, String, WeProperty)> = Vec::new();
+    for (key, raw) in props {
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        let prop_type = obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(
+            prop_type.as_str(),
+            "slider" | "bool" | "combo" | "color" | "text"
+        ) {
+            continue;
+        }
+        let raw_text = obj
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or(key.as_str());
+        let localized_text = resolve_localization_map(&loc_tables, raw_text);
+        let clean_text = strip_simple_html(raw_text);
+        let text = if clean_text.is_empty() {
+            key.clone()
+        } else {
+            clean_text
+        };
+        let order = obj.get("order").and_then(|v| v.as_i64()).unwrap_or(i64::MAX);
+        let index = obj.get("index").and_then(|v| v.as_i64()).unwrap_or(i64::MAX);
+
+        match prop_type.as_str() {
+            "slider" => {
+                let min = obj.get("min").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let max = obj.get("max").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                let (min, max) = if max >= min { (min, max) } else { (max, min) };
+                let precision = obj
+                    .get("precision")
+                    .and_then(|v| v.as_u64())
+                    .map(|p| p.min(6) as u32);
+                let step = obj
+                    .get("step")
+                    .and_then(|v| v.as_f64())
+                    .filter(|s| *s > 0.0)
+                    .or_else(|| {
+                        precision.map(|p| 10f64.powi(-(p as i32)).clamp(1e-6, (max - min).max(1e-6)))
+                    })
+                    .or_else(|| Some(if max - min <= 5.0 { 0.01 } else { 1.0 }));
+                let val = obj
+                    .get("value")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(min)
+                    .clamp(min, max);
+                items.push((
+                    order,
+                    index,
+                    key.clone(),
+                    WeProperty {
+                        key: key.clone(),
+                        prop_type,
+                        text,
+                        localized_text,
+                        value: Value::from(val),
+                        min: Some(min),
+                        max: Some(max),
+                        step,
+                        precision,
+                        options: Vec::new(),
+                        order,
+                    },
+                ));
+            }
+            "bool" => {
+                let val = obj.get("value").and_then(|v| v.as_bool()).unwrap_or(false);
+                items.push((
+                    order,
+                    index,
+                    key.clone(),
+                    WeProperty {
+                        key: key.clone(),
+                        prop_type,
+                        text,
+                        localized_text,
+                        value: Value::Bool(val),
+                        min: None,
+                        max: None,
+                        step: None,
+                        precision: None,
+                        options: Vec::new(),
+                        order,
+                    },
+                ));
+            }
+            "combo" => {
+                let options: Vec<WePropertyOption> = obj
+                    .get("options")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                let raw_label = item
+                                    .get("label")
+                                    .and_then(|l| l.as_str())
+                                    .unwrap_or_default();
+                                let localized_label =
+                                    resolve_localization_map(&loc_tables, raw_label);
+                                let label = strip_simple_html(raw_label);
+                                let value = item.get("value")?.clone();
+                                Some(WePropertyOption {
+                                    label: if label.is_empty() {
+                                        value.to_string()
+                                    } else {
+                                        label
+                                    },
+                                    value,
+                                    localized_label,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let val = obj
+                    .get("value")
+                    .cloned()
+                    .or_else(|| options.first().map(|o| o.value.clone()))
+                    .unwrap_or(Value::Null);
+                items.push((
+                    order,
+                    index,
+                    key.clone(),
+                    WeProperty {
+                        key: key.clone(),
+                        prop_type,
+                        text,
+                        localized_text,
+                        value: val,
+                        min: None,
+                        max: None,
+                        step: None,
+                        precision: None,
+                        options,
+                        order,
+                    },
+                ));
+            }
+            "color" => {
+                let val = obj
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("1 1 1")
+                    .to_string();
+                items.push((
+                    order,
+                    index,
+                    key.clone(),
+                    WeProperty {
+                        key: key.clone(),
+                        prop_type,
+                        text,
+                        localized_text,
+                        value: Value::String(val),
+                        min: None,
+                        max: None,
+                        step: None,
+                        precision: None,
+                        options: Vec::new(),
+                        order,
+                    },
+                ));
+            }
+            "text" => {
+                let Some(val) = obj.get("value").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                items.push((
+                    order,
+                    index,
+                    key.clone(),
+                    WeProperty {
+                        key: key.clone(),
+                        prop_type,
+                        text,
+                        localized_text,
+                        value: Value::String(val.to_string()),
+                        min: None,
+                        max: None,
+                        step: None,
+                        precision: None,
+                        options: Vec::new(),
+                        order,
+                    },
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    items.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    items.into_iter().map(|(_, _, _, p)| p).collect()
+}
+
+pub fn read_web_properties(wp: &Wallpaper) -> Vec<WeProperty> {
+    let Some(path) = find_project_json(wp) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(json) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    parse_we_properties_from_json(&json)
+}
+
+pub fn build_we_props_payload(wp: &Wallpaper) -> Value {
+    let mut out = serde_json::Map::new();
+    let props = read_web_properties(wp);
+    for prop in props {
+        let val = wp
+            .web_props
+            .get(&prop.key)
+            .cloned()
+            .unwrap_or(prop.value);
+        out.insert(prop.key, serde_json::json!({ "value": val }));
+    }
+    for (k, v) in &wp.web_props {
+        if !out.contains_key(k) {
+            out.insert(k.clone(), serde_json::json!({ "value": v }));
+        }
+    }
+    Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_we_properties_and_applies_overrides() {
+        let json: Value = serde_json::json!({
+            "general": {
+                "properties": {
+                    "b_slider": {
+                        "type": "slider",
+                        "order": 102,
+                        "index": 2,
+                        "min": 0,
+                        "max": 1,
+                        "precision": 3,
+                        "text": "<b>Brightness</b>",
+                        "value": 0.5
+                    },
+                    "a_combo": {
+                        "type": "combo",
+                        "order": 100,
+                        "index": 0,
+                        "text": "Look",
+                        "options": [
+                            { "label": "Gargantua", "value": "gargantua" },
+                            { "label": "Pantagruel", "value": "pantagruel" }
+                        ],
+                        "value": "gargantua"
+                    },
+                    "c_bool": {
+                        "type": "bool",
+                        "order": 101,
+                        "index": 1,
+                        "text": "Parallax",
+                        "value": false
+                    },
+                    "d_color": {
+                        "type": "color",
+                        "order": 0,
+                        "text": "ui_browse_properties_scheme_color",
+                        "value": "0.1 0.2 0.3"
+                    },
+                    "ignored_label": {
+                        "type": "text",
+                        "order": 103,
+                        "text": "Header only without value"
+                    }
+                },
+                "localization": {
+                    "zh-chs": {
+                        "Look": "风格",
+                        "Gargantua": "卡冈图雅"
+                    },
+                    "en-us": {
+                        "Look": "Look",
+                        "Gargantua": "Gargantua"
+                    },
+                    "ja-jp": {
+                        "Look": "スタイル"
+                    }
+                }
+            }
+        });
+
+        let props = parse_we_properties_from_json(&json);
+        let keys: Vec<&str> = props.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, vec!["d_color", "a_combo", "c_bool", "b_slider"]);
+        assert_eq!(props[3].text, "Brightness");
+        assert_eq!(props[3].step, Some(0.001));
+        assert_eq!(props[1].options.len(), 2);
+        assert_eq!(props[1].localized_text.get("zh-CN").map(String::as_str), Some("风格"));
+        assert_eq!(props[1].localized_text.get("ja").map(String::as_str), Some("スタイル"));
+        assert_eq!(
+            props[1].options[0].localized_label.get("zh-CN").map(String::as_str),
+            Some("卡冈图雅")
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "lumawall-we-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proj = dir.join("project.json");
+        std::fs::write(&proj, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let mut wp = new_base("web", "test", dir.join("index.html").to_string_lossy().into());
+        wp.web_root = Some(dir.to_string_lossy().into());
+        wp.web_props.insert("b_slider".into(), Value::from(0.8));
+
+        let payload = build_we_props_payload(&wp);
+        assert_eq!(payload["b_slider"]["value"], Value::from(0.8));
+        assert_eq!(payload["a_combo"]["value"], Value::from("gargantua"));
+        assert_eq!(payload["c_bool"]["value"], Value::Bool(false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

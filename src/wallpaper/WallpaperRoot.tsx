@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { getPayload, listen, saveThumbnail } from "../lib/api";
-import type { AntiAliasingMode, Payload, SceneParamValue } from "../lib/types";
+import { getPayload, listen, saveThumbnail, setAudioConsumer } from "../lib/api";
+import type { AntiAliasingMode, AudioSpectrumEvent, Payload, SceneParamValue } from "../lib/types";
 import type { SceneInstance } from "../scene";
 import { SceneCanvas } from "../components/SceneCanvas";
 
@@ -21,6 +21,7 @@ export function WallpaperRoot() {
   const [fps, setFps] = useState(60);
   const [forceMute, setForceMute] = useState(false);
   const [antiAliasing, setAntiAliasing] = useState<AntiAliasingMode>("none");
+  const [webAudioSubscribed, setWebAudioSubscribed] = useState(false);
 
   // 指针更新不触发 React 重渲染。
   const webFrame = useRef<HTMLIFrameElement>(null);
@@ -76,17 +77,66 @@ export function WallpaperRoot() {
       if (r.antiAliasing) setAntiAliasing(r.antiAliasing);
     });
 
-    register<{ x: number; y: number }>("lw:pointer", (pt) => {
+    register<{ x: number; y: number; buttons?: number }>("lw:pointer", (pt) => {
       if (payloadRef.current?.kind === "web") {
-        lastPointer.current = pt;
-        if (webFrame.current) sendPointer(webFrame.current, pt);
+        lastPointer.current = { x: pt.x, y: pt.y };
+        if (webFrame.current) {
+          postToWebFrame(webFrame.current, {
+            type: "lw:pointer",
+            x: pt.x,
+            y: pt.y,
+            buttons: pt.buttons ?? 0,
+          });
+        }
         return;
       }
       sceneInstRef.current?.setPointer(pt.x, pt.y);
     });
+    register<{ x: number; y: number }>("lw:pointerdown", (pt) => {
+      if (payloadRef.current?.kind === "web" && webFrame.current) {
+        postToWebFrame(webFrame.current, { type: "lw:pointerdown", x: pt.x, y: pt.y });
+      }
+    });
+    register<{ x: number; y: number; click?: boolean }>("lw:pointerup", (pt) => {
+      if (payloadRef.current?.kind === "web" && webFrame.current) {
+        postToWebFrame(webFrame.current, {
+          type: "lw:pointerup",
+          x: pt.x,
+          y: pt.y,
+          click: Boolean(pt.click),
+        });
+      }
+    });
     register<{ x: number; y: number }>("lw:click", (pt) => {
       if (payloadRef.current?.kind === "web" && webFrame.current) {
-        sendPointer(webFrame.current, pt, "lw:click");
+        postToWebFrame(webFrame.current, { type: "lw:click", x: pt.x, y: pt.y });
+      }
+    });
+    register<{ x: number; y: number; deltaX: number; deltaY: number }>("lw:wheel", (ev) => {
+      if (payloadRef.current?.kind === "web" && webFrame.current) {
+        postToWebFrame(webFrame.current, {
+          type: "lw:wheel",
+          x: ev.x,
+          y: ev.y,
+          deltaX: ev.deltaX,
+          deltaY: ev.deltaY,
+        });
+      }
+    });
+    register<AudioSpectrumEvent>("lw:audio-spectrum", (ev) => {
+      const cur = payloadRef.current;
+      if (!cur) return;
+      if (cur.kind === "scene" && cur.scene_preset === "waves") {
+        sceneInstRef.current?.setAudio?.(ev.level, ev.bass, ev.mid, ev.treble);
+      } else if (cur.kind === "web" && webFrame.current?.contentWindow) {
+        try {
+          webFrame.current.contentWindow.postMessage(
+            { type: "lw:audio-spectrum", data: ev.bands },
+            "*",
+          );
+        } catch {
+          /* 忽略跨域错误 */
+        }
       }
     });
 
@@ -95,6 +145,52 @@ export function WallpaperRoot() {
       unsubs.forEach((u) => u());
     };
   }, [monitor]);
+
+  useEffect(() => {
+    setWebAudioSubscribed(false);
+  }, [payload?.web_url, payload?.audio_reload_seq]);
+
+  const capture = useCallback(async (dataUrl: string) => {
+    const current = payloadRef.current;
+    const id = current?.wallpaper_id;
+    if (!id || current?.thumbnail_hint || capturedIdRef.current === id) return;
+    capturedIdRef.current = id;
+    try {
+      await saveThumbnail(id, dataUrl);
+    } catch {
+      capturedIdRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    const onMessage = (e: MessageEvent) => {
+      if (!webFrame.current || e.source !== webFrame.current.contentWindow) return;
+      const data = e.data as { type?: string; active?: boolean; dataUrl?: string } | null;
+      if (data?.type === "lw:audio-subscribe") {
+        setWebAudioSubscribed(Boolean(data.active));
+      } else if (
+        data?.type === "lw:thumb" &&
+        typeof data.dataUrl === "string" &&
+        data.dataUrl.startsWith("data:image/")
+      ) {
+        void capture(data.dataUrl);
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [capture]);
+
+  const wantsAudio =
+    !paused &&
+    ((payload?.kind === "scene" && payload.scene_preset === "waves") ||
+      (payload?.kind === "web" && webAudioSubscribed));
+
+  useEffect(() => {
+    void setAudioConsumer(wantsAudio);
+    return () => {
+      if (wantsAudio) void setAudioConsumer(false);
+    };
+  }, [wantsAudio]);
 
   // 等真正的壁纸内容完成首两帧合成后再通知后端显示窗口（消除白屏闪烁）
   const shownRef = useRef(false);
@@ -112,18 +208,6 @@ export function WallpaperRoot() {
       cancelAnimationFrame(raf2);
     };
   }, [payload]);
-
-  const capture = useCallback(async (dataUrl: string) => {
-    const current = payloadRef.current;
-    const id = current?.wallpaper_id;
-    if (!id || current?.thumbnail_hint || capturedIdRef.current === id) return;
-    capturedIdRef.current = id;
-    try {
-      await saveThumbnail(id, dataUrl);
-    } catch {
-      /* 缩略图失败不影响壁纸播放 */
-    }
-  }, []);
 
   const handleSceneInstance = useCallback((inst: SceneInstance | null) => {
     sceneInstRef.current = inst;
@@ -155,9 +239,10 @@ export function WallpaperRoot() {
   }
 
   if ((payload.kind === "video" || payload.kind === "image") && payload.media_url) {
+    const reloadSuffix = payload.kind === "video" ? `:${payload.audio_reload_seq ?? 0}` : "";
     return (
       <MediaWallpaper
-        key={`${payload.wallpaper_id ?? ""}:${payload.media_url}`}
+        key={`${payload.wallpaper_id ?? ""}:${payload.media_url}${reloadSuffix}`}
         payload={payload}
         muted={effectiveMuted}
         paused={paused}
@@ -170,10 +255,12 @@ export function WallpaperRoot() {
   if (payload.web_url) {
     return (
       <WebWallpaper
-        key={payload.web_url}
+        key={`${payload.web_url}:${payload.audio_reload_seq ?? 0}`}
         url={payload.web_url}
         frameRef={webFrame}
         pointer={payload.kind === "web" ? lastPointer : null}
+        webProps={payload.web_props ?? null}
+        hasThumb={Boolean(payload.thumbnail_hint)}
         muted={effectiveMuted}
         volume={payload.volume}
         paused={paused}
@@ -184,14 +271,28 @@ export function WallpaperRoot() {
   return <div className="h-full w-full bg-ink-950" />;
 }
 
-function sendPointer(frame: HTMLIFrameElement, pt: { x: number; y: number }, type: "lw:pointer" | "lw:click" = "lw:pointer") {
-  frame.contentWindow?.postMessage({ type, x: pt.x, y: pt.y }, new URL(frame.src).origin);
+function postToWebFrame(frame: HTMLIFrameElement, msg: Record<string, unknown>) {
+  const win = frame.contentWindow;
+  if (!win) return;
+  let origin = "*";
+  try {
+    origin = new URL(frame.src).origin;
+  } catch {
+    origin = "*";
+  }
+  try {
+    win.postMessage(msg, origin);
+  } catch {
+    /* 忽略跨域错误 */
+  }
 }
 
 function WebWallpaper({
   frameRef,
   pointer,
   url,
+  webProps,
+  hasThumb,
   muted,
   volume,
   paused,
@@ -199,10 +300,21 @@ function WebWallpaper({
   url: string;
   frameRef: React.RefObject<HTMLIFrameElement | null>;
   pointer: React.RefObject<{ x: number; y: number } | null> | null;
+  webProps?: Record<string, { value: unknown }> | null;
+  hasThumb: boolean;
   muted: boolean;
   volume: number;
   paused: boolean;
 }) {
+  const prevWebPropsRef = useRef<Record<string, { value: unknown }> | null>(null);
+  const loadedRef = useRef(false);
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    setLoaded(false);
+    loadedRef.current = false;
+  }, [url]);
+
   const syncAudio = useCallback(() => {
     const win = frameRef.current?.contentWindow;
     if (!win) return;
@@ -217,6 +329,33 @@ function WebWallpaper({
     syncAudio();
   }, [syncAudio]);
 
+  useEffect(() => {
+    const frame = frameRef.current;
+    if (!frame || !loadedRef.current) return;
+    const prev = prevWebPropsRef.current ?? {};
+    const curr = webProps ?? {};
+    const diff: Record<string, { value: unknown }> = {};
+    for (const [k, v] of Object.entries(curr)) {
+      if (JSON.stringify(prev[k]) !== JSON.stringify(v)) {
+        diff[k] = v;
+      }
+    }
+    if (Object.keys(diff).length > 0) {
+      postToWebFrame(frame, { type: "lw:we-props", props: diff });
+    }
+    prevWebPropsRef.current = curr;
+  }, [frameRef, webProps]);
+
+  useEffect(() => {
+    if (!loaded || hasThumb || paused) return;
+    const frame = frameRef.current;
+    if (!frame) return;
+    const timer = window.setTimeout(() => {
+      postToWebFrame(frame, { type: "lw:capture-thumb" });
+    }, 1400);
+    return () => window.clearTimeout(timer);
+  }, [frameRef, hasThumb, loaded, paused]);
+
   return (
     <iframe
       ref={frameRef}
@@ -226,8 +365,18 @@ function WebWallpaper({
       sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
       allow="autoplay; fullscreen"
       onLoad={(event) => {
+        loadedRef.current = true;
+        setLoaded(true);
+        prevWebPropsRef.current = webProps ?? {};
         syncAudio();
-        if (!paused && pointer?.current) sendPointer(event.currentTarget, pointer.current);
+        if (!paused && pointer?.current) {
+          postToWebFrame(event.currentTarget, {
+            type: "lw:pointer",
+            x: pointer.current.x,
+            y: pointer.current.y,
+            buttons: 0,
+          });
+        }
       }}
     />
   );

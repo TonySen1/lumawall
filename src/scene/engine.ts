@@ -161,6 +161,11 @@ export interface SceneFrame {
   /** 平滑后的指针位置，0..1 */
   pointerX: number;
   pointerY: number;
+  /** 平滑后的音频能量（0..1）：总电平、低频、中频、高频 */
+  audioLevel: number;
+  audioBass: number;
+  audioMid: number;
+  audioTreble: number;
 }
 
 /* ------------------------------------------------------------------ *
@@ -181,6 +186,10 @@ abstract class BaseScene implements SceneInstance {
     aspect: 1,
     pointerX: 0.5,
     pointerY: 0.5,
+    audioLevel: 0,
+    audioBass: 0,
+    audioMid: 0,
+    audioTreble: 0,
   };
 
   private readonly requestFrame: ((callback: FrameRequestCallback) => number) | null;
@@ -210,6 +219,10 @@ abstract class BaseScene implements SceneInstance {
   private elapsed = 0;
   private pointerTargetX = 0.5;
   private pointerTargetY = 0.5;
+  private audioTargetLevel = 0;
+  private audioTargetBass = 0;
+  private audioTargetMid = 0;
+  private audioTargetTreble = 0;
 
   constructor(canvas: HTMLCanvasElement, specs: readonly SceneParamSpec[], options?: SceneMountOptions) {
     this.canvas = canvas;
@@ -246,6 +259,13 @@ abstract class BaseScene implements SceneInstance {
   setPointer(nx: number, ny: number): void {
     this.pointerTargetX = clamp01(Number.isFinite(nx) ? nx : 0.5);
     this.pointerTargetY = clamp01(Number.isFinite(ny) ? ny : 0.5);
+  }
+
+  setAudio(level: number, bass: number, mid: number, treble: number): void {
+    this.audioTargetLevel = clamp01(Number.isFinite(level) ? level : 0);
+    this.audioTargetBass = clamp01(Number.isFinite(bass) ? bass : 0);
+    this.audioTargetMid = clamp01(Number.isFinite(mid) ? mid : 0);
+    this.audioTargetTreble = clamp01(Number.isFinite(treble) ? treble : 0);
   }
 
   setPaused(paused: boolean): void {
@@ -367,10 +387,19 @@ abstract class BaseScene implements SceneInstance {
     if (dt <= 0) {
       f.pointerX = this.pointerTargetX;
       f.pointerY = this.pointerTargetY;
+      f.audioLevel = this.audioTargetLevel;
+      f.audioBass = this.audioTargetBass;
+      f.audioMid = this.audioTargetMid;
+      f.audioTreble = this.audioTargetTreble;
     } else {
       const ease = Math.min(1, dt * 5.5);
       f.pointerX += (this.pointerTargetX - f.pointerX) * ease;
       f.pointerY += (this.pointerTargetY - f.pointerY) * ease;
+      const audioEase = Math.min(1, dt * 14.0);
+      f.audioLevel += (this.audioTargetLevel - f.audioLevel) * audioEase;
+      f.audioBass += (this.audioTargetBass - f.audioBass) * audioEase;
+      f.audioMid += (this.audioTargetMid - f.audioMid) * audioEase;
+      f.audioTreble += (this.audioTargetTreble - f.audioTreble) * audioEase;
     }
     this.render(f);
   }
@@ -468,6 +497,7 @@ const FRAGMENT_HEAD = stripIndent(`
   uniform vec2 uRes;
   uniform vec2 uPointer;
   uniform float uTime;
+  uniform vec4 uAudio;
 `);
 
 /** 噪声 / 调色小工具库，所有场景片段都能直接用 */
@@ -578,6 +608,7 @@ interface BaseUniforms {
   time: WebGLUniformLocation | null;
   res: WebGLUniformLocation | null;
   pointer: WebGLUniformLocation | null;
+  audio: WebGLUniformLocation | null;
 }
 
 function acquireContext(
@@ -660,7 +691,7 @@ class ShaderScene extends BaseScene {
   private program: WebGLProgram | null = null;
   private quad: WebGLBuffer | null = null;
   private bindings: UniformBinding[] = [];
-  private base: BaseUniforms = { time: null, res: null, pointer: null };
+  private base: BaseUniforms = { time: null, res: null, pointer: null, audio: null };
   private contextLost = false;
 
   private readonly onContextLost = (e: Event): void => {
@@ -727,6 +758,7 @@ class ShaderScene extends BaseScene {
       time: gl.getUniformLocation(program, "uTime"),
       res: gl.getUniformLocation(program, "uRes"),
       pointer: gl.getUniformLocation(program, "uPointer"),
+      audio: gl.getUniformLocation(program, "uAudio"),
     };
   }
 
@@ -751,6 +783,7 @@ class ShaderScene extends BaseScene {
     if (base.time) gl.uniform1f(base.time, frame.time);
     if (base.res) gl.uniform2f(base.res, frame.bufferWidth, frame.bufferHeight);
     if (base.pointer) gl.uniform2f(base.pointer, frame.pointerX, frame.pointerY);
+    if (base.audio) gl.uniform4f(base.audio, frame.audioLevel, frame.audioBass, frame.audioMid, frame.audioTreble);
 
     const bindings = this.bindings;
     for (let i = 0; i < bindings.length; i++) {

@@ -71,6 +71,8 @@ export interface SceneInstance {
   setFpsCap(fps: number): void;
   /** 实时切换抗锯齿档位（原生 / 轻度 / 精细 / 极致） */
   setAntiAliasing?(mode: AntiAliasingMode): void;
+  /** 实时注入音频能量（0..1），用于声波类场景响应系统音频 */
+  setAudio?(level: number, bass: number, mid: number, treble: number): void;
   /** CSS 尺寸 + 设备像素比，内部会夹到 maxDpr 以内 */
   resize(cssWidth: number, cssHeight: number, dpr: number): void;
   /** 同步渲染当前帧并导出截图 DataURL（无需开启 preserveDrawingBuffer） */

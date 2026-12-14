@@ -6,12 +6,14 @@ import { listen as tauriListen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AppState,
+  AudioDevice,
   Monitor,
   Payload,
   Settings,
   UpdateCheckResult,
   Wallpaper,
   SceneParamValue,
+  WeProperty,
 } from "./types";
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -20,14 +22,8 @@ export const DEFAULT_REPO_URL = "https://github.com/TonySen1/lumawall";
 /* ------------------------------------------------------------- mock 数据 */
 
 const MOCK_SCENES: Array<[string, string, string]> = [
-  ["aurora", "极光穹顶", "#8b5cf6"],
-  ["nebula", "星云深空", "#6366f1"],
-  ["rain", "雨夜霓虹", "#22d3ee"],
   ["snow", "落雪静冬", "#a5b4fc"],
-  ["fluid", "熔岩流体", "#fb7185"],
-  ["grid", "赛博电网", "#2dd4bf"],
   ["particles", "星尘粒子", "#a78bfa"],
-  ["waves", "声波海洋", "#38bdf8"],
 ];
 
 function mockWallpaper(preset: string, name: string, accent: string, i: number): Wallpaper {
@@ -58,13 +54,13 @@ const MOCK_MONITORS: Monitor[] = [
 function mockState(): AppState {
   return {
     wallpapers: MOCK_SCENES.map(([p, n, a], i) => mockWallpaper(p, n, a, i)),
-    assignments: { [MOCK_MONITORS[0].key]: "scene-aurora" },
+    assignments: { [MOCK_MONITORS[0].key]: "scene-snow" },
     settings: {
       autostart: false,
       pause_on_fullscreen: true,
       pause_on_battery: false,
       pause_on_maximized: false,
-      mute_all: true,
+      mute_all: false,
       fps_cap: 60,
       battery_fps: 30,
       apply_on_start: true,
@@ -78,6 +74,10 @@ function mockState(): AppState {
       theme_mode: "dark",
       theme_follow_video: false,
       update_url: DEFAULT_REPO_URL,
+      audio_input_device: "",
+      audio_recording_volume: 100,
+      audio_recording_threshold: 0,
+      audio_reload_on_device_change: true,
     },
     media: { base: "", port: 0, token: "" },
     runtime: {
@@ -145,6 +145,9 @@ function mockCall<T>(cmd: string, args?: Record<string, unknown>): T {
                     },
                   }
                 : {}),
+              ...(patch.webProps !== undefined
+                ? { web_props: patch.webProps as Record<string, unknown> }
+                : {}),
               updated_at: now,
             } as Wallpaper)
           : w,
@@ -186,7 +189,7 @@ function mockCall<T>(cmd: string, args?: Record<string, unknown>): T {
       throw new Error(t("浏览器预览模式下不支持导入本地文件"));
     case "add_url": {
       const wp: Wallpaper = {
-        ...mockWallpaper("grid", String(args?.url ?? t("网页壁纸")), "#38bdf8", 0),
+        ...mockWallpaper("snow", String(args?.url ?? t("网页壁纸")), "#38bdf8", 0),
         id: `url-${now}`,
         kind: "url",
         source: String(args?.url ?? ""),
@@ -216,6 +219,19 @@ function mockCall<T>(cmd: string, args?: Record<string, unknown>): T {
       if (target) window.open(target, "_blank", "noopener,noreferrer");
       return undefined as unknown as T;
     }
+    case "get_audio_devices": {
+      const devices: AudioDevice[] = [
+        { id: "mock-render-default", name: "扬声器 (Realtek Audio)", flow: "render", is_default: true },
+        { id: "mock-capture-default", name: "麦克风阵列 (USB Audio)", flow: "capture", is_default: true },
+      ];
+      return devices as unknown as T;
+    }
+    case "preview_audio_params":
+    case "set_audio_consumer":
+    case "set_audio_meter_active":
+      return undefined as unknown as T;
+    case "get_web_properties":
+      return [] as unknown as T;
     default:
       return undefined as unknown as T;
   }
@@ -232,6 +248,7 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 export const getState = () => call<AppState>("get_state");
 export const getMonitors = () => call<Monitor[]>("get_monitors");
 export const getPayload = (monitor: string) => call<Payload | null>("get_payload", { monitor });
+export const getWebProperties = (id: string) => call<WeProperty[]>("get_web_properties", { id });
 
 /* ------------------------------------------------------------- 壁纸库 */
 
@@ -264,6 +281,15 @@ export const openExternalUrl = (url: string) => call<void>("open_external_url", 
 export const quitApp = () => call<void>("quit_app");
 export const saveThumbnail = (id: string, dataUrl: string) =>
   call<void>("save_thumbnail", { id, dataUrl });
+export const getAudioDevices = () => call<AudioDevice[]>("get_audio_devices");
+export const previewAudioParams = (recordingVolume: number, recordingThreshold: number) =>
+  isTauri
+    ? invoke<void>("preview_audio_params", { recordingVolume, recordingThreshold })
+    : Promise.resolve();
+export const setAudioConsumer = (active: boolean) =>
+  isTauri ? invoke<void>("set_audio_consumer", { active }) : Promise.resolve();
+export const setAudioMeterActive = (active: boolean) =>
+  isTauri ? invoke<void>("set_audio_meter_active", { active }) : Promise.resolve();
 
 /* ------------------------------------------------------------- 系统对话框 */
 

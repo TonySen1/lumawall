@@ -359,19 +359,56 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-/// 为本地网页壁纸注入轻量级音频桥接脚本：
-/// 统一接管 HTMLMediaElement（<audio>/<video>）与 Web Audio API（AudioContext），
-/// 支持初始静音/音量（首毫秒不炸音）及父窗口 postMessage 实时调节音量/静音/暂停。
-fn web_audio_shim(muted: bool, volume: f32, paused: bool) -> String {
+fn safe_inline_json(v: &serde_json::Value) -> String {
+    serde_json::to_string(v)
+        .unwrap_or_else(|_| "{}".into())
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// 为本地网页壁纸注入轻量级桥接脚本：
+/// - 接管 HTMLMediaElement（<audio>/<video>）与 Web Audio API（AudioContext）
+/// - 桥接 Wallpaper Engine 属性监听（wallpaperPropertyListener）
+/// - 模拟原生 <input type="range"> 拖动、<select> 页内浮层菜单与滚轮滚动
+fn web_audio_shim(muted: bool, volume: f32, paused: bool, web_props: &serde_json::Value) -> String {
     let vol = volume.clamp(0.0, 1.0);
+    let initial_props = safe_inline_json(web_props);
     format!(
-        r#"<script data-lw-audio="1">(function(){{
+        r##"<script data-lw-audio="1">(function(){{
 if(window.__LW_AUDIO_HOOKED__)return;window.__LW_AUDIO_HOOKED__=true;
 var st={{muted:{muted},volume:{vol:.4},paused:{paused}}};
 var ctxs=new Set();
 var gains=new WeakMap();
 var mediaEls=new Set();
 var mediaBaseVol=new WeakMap();
+var audioListener=null;
+var pendingWeProps={initial_props};
+var weListener=window.wallpaperPropertyListener;
+function applyWePropsTo(l,props){{
+  if(!l||typeof l.applyUserProperties!=="function"||!props||typeof props!=="object")return;
+  var keys=Object.keys(props);
+  if(!keys.length)return;
+  try{{l.applyUserProperties(props);}}catch(_e){{}}
+}}
+try{{
+  Object.defineProperty(window,"wallpaperPropertyListener",{{
+    configurable:true,
+    enumerable:true,
+    get:function(){{return weListener;}},
+    set:function(v){{
+      weListener=v;
+      applyWePropsTo(v,pendingWeProps);
+    }}
+  }});
+  if(weListener)applyWePropsTo(weListener,pendingWeProps);
+}}catch(_e){{}}
+window.wallpaperRegisterAudioListener=function(cb){{
+  audioListener=typeof cb==="function"?cb:null;
+  try{{window.parent.postMessage({{type:"lw:audio-subscribe",active:Boolean(audioListener)}},"*");}}catch(_e){{}}
+}};
 function effVol(){{return(st.muted||st.paused)?0:Math.max(0,Math.min(1,st.volume));}}
 function trackMedia(el){{if(el&&typeof el.volume==="number")mediaEls.add(el);}}
 function applyMedia(el){{
@@ -386,7 +423,23 @@ function applyMedia(el){{
     else if(!st.paused&&el.__lwPaused){{el.__lwPaused=false;var p=el.play();if(p&&p.catch)p.catch(function(){{}});}}
   }}catch(_e){{}}
 }}
+var activeRange=null;
+var activeRangeStart=null;
+var menuEl=null;
+var menuSelect=null;
+var suppressSelect=null;
+var rangeDesc=window.HTMLInputElement&&Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,"value");
+function closeSelectMenu(){{
+  if(menuEl&&menuEl.parentNode)menuEl.parentNode.removeChild(menuEl);
+  menuEl=null;
+  menuSelect=null;
+}}
 function applyAll(){{
+  if(st.paused){{
+    activeRange=null;
+    activeRangeStart=null;
+    closeSelectMenu();
+  }}
   var v=effVol();
   ctxs.forEach(function(ctx){{
     var g=gains.get(ctx);
@@ -398,7 +451,7 @@ function applyAll(){{
   }});
   try{{document.querySelectorAll("audio,video").forEach(trackMedia);}}catch(_e){{}}
   mediaEls.forEach(applyMedia);
-  try{{if(window.wallpaperPropertyListener&&typeof window.wallpaperPropertyListener.setPaused==="function")window.wallpaperPropertyListener.setPaused(st.paused);}}catch(_e){{}}
+  try{{if(weListener&&typeof weListener.setPaused==="function")weListener.setPaused(st.paused);}}catch(_e){{}}
 }}
 var AC=window.AudioContext||window.webkitAudioContext;
 if(AC&&AC.prototype&&AC.prototype.createMediaElementSource){{
@@ -461,18 +514,213 @@ if(typeof MutationObserver==="function"){{
     }}
   }}).observe(document.documentElement||document,{{childList:true,subtree:true}});
 }}
+function findRange(el){{
+  if(!el||el.nodeType!==1)return null;
+  if(el.tagName==="INPUT"&&el.type==="range"&&!el.disabled)return el;
+  return null;
+}}
+function updateRange(inp,clientX){{
+  if(!inp||!inp.isConnected||inp.disabled)return;
+  var rect=inp.getBoundingClientRect();
+  if(!rect||rect.width<=0)return;
+  var pad=Math.min(8,rect.height/2,rect.width/4);
+  var spanPx=Math.max(1,rect.width-pad*2);
+  var ratio=Math.max(0,Math.min(1,(clientX-(rect.left+pad))/spanPx));
+  var min=Number(inp.min);if(!Number.isFinite(min))min=0;
+  var max=Number(inp.max);if(!Number.isFinite(max))max=100;
+  if(max<=min)return;
+  var raw=min+ratio*(max-min);
+  var stepAttr=inp.getAttribute("step");
+  var val=raw;
+  if(stepAttr!=="any"){{
+    var step=Number(inp.step||1);
+    if(Number.isFinite(step)&&step>0){{
+      var steps=Math.round((raw-min)/step);
+      val=min+steps*step;
+      var dec=(String(step).split(".")[1]||"").length;
+      if(dec>0)val=Number(val.toFixed(Math.min(8,dec)));
+    }}
+  }}
+  val=Math.max(min,Math.min(max,val));
+  var nextStr=String(val);
+  if(inp.value!==nextStr){{
+    if(rangeDesc&&rangeDesc.set)rangeDesc.set.call(inp,nextStr);
+    else inp.value=nextStr;
+    inp.dispatchEvent(new Event("input",{{bubbles:true,composed:true}}));
+  }}
+}}
+function findSelect(el){{
+  if(!el||el.nodeType!==1)return null;
+  var sel=el.closest&&el.closest("select");
+  if(sel&&!sel.disabled)return sel;
+  var lbl=el.closest&&el.closest("label");
+  if(lbl&&lbl.control&&lbl.control.tagName==="SELECT"&&!lbl.control.disabled)return lbl.control;
+  return null;
+}}
+function openSelectMenu(sel){{
+  closeSelectMenu();
+  if(!sel||!sel.isConnected||sel.disabled)return;
+  var rect=sel.getBoundingClientRect();
+  var box=document.createElement("div");
+  box.setAttribute("data-lw-select-menu","1");
+  box.style.cssText="position:fixed;z-index:2147483647;min-width:"+Math.max(120,Math.round(rect.width))+"px;max-width:calc(100vw - 16px);max-height:240px;overflow-y:auto;padding:4px;background:rgba(20,18,24,0.94);color:#ece8e3;border:1px solid rgba(255,255,255,0.14);border-radius:10px;backdrop-filter:blur(18px);box-shadow:0 12px 36px rgba(0,0,0,0.55);font:12px/1.4 system-ui,-apple-system,'Microsoft YaHei',sans-serif;";
+  var opts=sel.options;
+  var lastGroup=null;
+  for(var i=0;i<opts.length;i++){{
+    var opt=opts[i];
+    if(opt.hidden)continue;
+    if(opt.parentElement&&opt.parentElement.tagName==="OPTGROUP"&&opt.parentElement!==lastGroup){{
+      lastGroup=opt.parentElement;
+      var gh=document.createElement("div");
+      gh.textContent=lastGroup.label||"";
+      gh.style.cssText="padding:4px 8px 2px;font-size:10.5px;color:rgba(236,232,227,0.45);";
+      box.appendChild(gh);
+    }}
+    var row=document.createElement("div");
+    row.setAttribute("data-lw-opt-idx",String(opt.index));
+    row.textContent=opt.textContent||opt.label||"";
+    var isSel=opt.index===sel.selectedIndex;
+    var isDis=opt.disabled||(opt.parentElement&&opt.parentElement.tagName==="OPTGROUP"&&opt.parentElement.disabled);
+    if(isDis)row.setAttribute("data-lw-opt-disabled","1");
+    row.style.cssText="padding:6px 10px;border-radius:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:"+(isDis?"default":"pointer")+";opacity:"+(isDis?"0.4":"1")+";background:"+(isSel?"rgba(240,162,104,0.22)":"transparent")+";color:"+(isSel?"#f0a268":"#ece8e3")+";";
+    box.appendChild(row);
+  }}
+  (document.body||document.documentElement).appendChild(box);
+  var br=box.getBoundingClientRect();
+  var top=rect.bottom+4;
+  if(top+br.height>innerHeight-8&&rect.top-br.height-4>=8)top=rect.top-br.height-4;
+  var left=Math.max(8,Math.min(innerWidth-br.width-8,rect.left));
+  box.style.top=Math.round(Math.max(8,top))+"px";
+  box.style.left=Math.round(left)+"px";
+  menuEl=box;
+  menuSelect=sel;
+}}
+function scrollAt(target,dx,dy){{
+  var el=target&&target.nodeType===1?target:document.documentElement;
+  while(el&&el!==document){{
+    var cs=getComputedStyle(el);
+    var oy=cs.overflowY,ox=cs.overflowX;
+    var canY=(oy==="auto"||oy==="scroll"||oy==="overlay")&&el.scrollHeight>el.clientHeight+1;
+    var canX=(ox==="auto"||ox==="scroll"||ox==="overlay")&&el.scrollWidth>el.clientWidth+1;
+    var moved=false;
+    if(dy&&canY){{
+      var prevY=el.scrollTop;
+      el.scrollTop=prevY+dy;
+      if(el.scrollTop!==prevY)moved=true;
+    }}
+    if(dx&&canX){{
+      var prevX=el.scrollLeft;
+      el.scrollLeft=prevX+dx;
+      if(el.scrollLeft!==prevX)moved=true;
+    }}
+    if(moved)return;
+    el=el.parentElement;
+  }}
+  var se=document.scrollingElement||document.documentElement;
+  if(se){{
+    if(dy)se.scrollTop+=dy;
+    if(dx)se.scrollLeft+=dx;
+  }}
+}}
+window.addEventListener("keydown",function(e){{if(e.key==="Escape")closeSelectMenu();}});
+window.addEventListener("resize",closeSelectMenu);
 window.addEventListener("message",function(e){{
   var d=e&&e.data;
   if(e.source!==window.parent||!d)return;
-  if(d.type==="lw:pointer"||d.type==="lw:click"){{
+  if(d.type==="lw:we-props"){{
+    if(d.props&&typeof d.props==="object"){{
+      pendingWeProps=Object.assign({{}},pendingWeProps,d.props);
+      applyWePropsTo(weListener,d.props);
+    }}
+    return;
+  }}
+  if(d.type==="lw:pointer"||d.type==="lw:pointerdown"||d.type==="lw:pointerup"||d.type==="lw:click"||d.type==="lw:wheel"){{
     if(st.paused||!Number.isFinite(d.x)||!Number.isFinite(d.y)||!innerWidth||!innerHeight)return;
     var x=Math.max(0,Math.min(innerWidth-1,Math.floor(d.x*innerWidth)));
     var y=Math.max(0,Math.min(innerHeight-1,Math.floor(d.y*innerHeight)));
     var target=document.elementFromPoint(x,y)||document;
+    if(d.type==="lw:wheel"){{
+      var we=new WheelEvent("wheel",{{bubbles:true,cancelable:true,composed:true,view:window,clientX:x,clientY:y,deltaX:Number(d.deltaX)||0,deltaY:Number(d.deltaY)||0,deltaMode:0}});
+      var dispatched=target.dispatchEvent(we);
+      if(dispatched)scrollAt(target,Number(d.deltaX)||0,Number(d.deltaY)||0);
+      return;
+    }}
     var init={{bubbles:true,cancelable:true,composed:true,view:window,clientX:x,clientY:y,
       pointerId:1,pointerType:"mouse",isPrimary:true}};
+    if(d.type==="lw:pointerdown"){{
+      suppressSelect=null;
+      if(menuEl&&target!==document&&(!target.closest||!target.closest("[data-lw-select-menu]"))){{
+        var hitSel=findSelect(target);
+        if(hitSel&&hitSel===menuSelect)suppressSelect=hitSel;
+        closeSelectMenu();
+      }}
+      var r=findRange(target);
+      if(r){{
+        activeRange=r;
+        activeRangeStart=r.value;
+        updateRange(r,x);
+      }}
+      init.buttons=1;
+      if(window.PointerEvent)target.dispatchEvent(new PointerEvent("pointerdown",init));
+      target.dispatchEvent(new MouseEvent("mousedown",init));
+      return;
+    }}
+    if(d.type==="lw:pointerup"){{
+      if(activeRange){{
+        var rUp=activeRange;
+        var startVal=activeRangeStart;
+        activeRange=null;
+        activeRangeStart=null;
+        updateRange(rUp,x);
+        if(rUp.isConnected&&rUp.value!==startVal)rUp.dispatchEvent(new Event("change",{{bubbles:true,composed:true}}));
+      }}
+      init.buttons=0;
+      if(window.PointerEvent)target.dispatchEvent(new PointerEvent("pointerup",init));
+      target.dispatchEvent(new MouseEvent("mouseup",init));
+      if(d.click&&target!==document&&(!target.closest||!target.closest(":disabled"))){{
+        var optRow=target.closest&&target.closest("[data-lw-opt-idx]");
+        if(optRow&&menuSelect){{
+          if(!optRow.hasAttribute("data-lw-opt-disabled")){{
+            var idx=Number(optRow.getAttribute("data-lw-opt-idx"));
+            var selTarget=menuSelect;
+            closeSelectMenu();
+            if(selTarget.isConnected&&Number.isInteger(idx)&&selTarget.selectedIndex!==idx){{
+              selTarget.selectedIndex=idx;
+              selTarget.dispatchEvent(new Event("input",{{bubbles:true,composed:true}}));
+              selTarget.dispatchEvent(new Event("change",{{bubbles:true,composed:true}}));
+            }}
+          }}
+          return;
+        }}
+        var selHit=findSelect(target);
+        if(selHit){{
+          if(suppressSelect===selHit){{suppressSelect=null;return;}}
+          openSelectMenu(selHit);
+          return;
+        }}
+        init.detail=1;
+        if(target.isConnected)target.dispatchEvent(new MouseEvent("click",init));
+      }}
+      return;
+    }}
     if(d.type==="lw:click"){{
-      if(target===document||target.closest(":disabled"))return;
+      if(target===document||(target.closest&&target.closest(":disabled")))return;
+      var optRow2=target.closest&&target.closest("[data-lw-opt-idx]");
+      if(optRow2&&menuSelect){{
+        if(!optRow2.hasAttribute("data-lw-opt-disabled")){{
+          var idx2=Number(optRow2.getAttribute("data-lw-opt-idx"));
+          var selTarget2=menuSelect;
+          closeSelectMenu();
+          if(selTarget2.isConnected&&Number.isInteger(idx2)&&selTarget2.selectedIndex!==idx2){{
+            selTarget2.selectedIndex=idx2;
+            selTarget2.dispatchEvent(new Event("input",{{bubbles:true,composed:true}}));
+            selTarget2.dispatchEvent(new Event("change",{{bubbles:true,composed:true}}));
+          }}
+        }}
+        return;
+      }}
+      var selHit2=findSelect(target);
+      if(selHit2){{openSelectMenu(selHit2);return;}}
       init.detail=1;
       init.buttons=1;
       if(window.PointerEvent)target.dispatchEvent(new PointerEvent("pointerdown",init));
@@ -483,8 +731,18 @@ window.addEventListener("message",function(e){{
       if(target.isConnected)target.dispatchEvent(new MouseEvent("click",init));
       return;
     }}
+    if(activeRange&&activeRange.isConnected)updateRange(activeRange,x);
+    init.buttons=Number(d.buttons)||0;
     if(window.PointerEvent)target.dispatchEvent(new PointerEvent("pointermove",init));
     target.dispatchEvent(new MouseEvent("mousemove",init));
+    return;
+  }}
+  if(d.type==="lw:capture-thumb"){{
+    captureThumb(0);
+    return;
+  }}
+  if(d.type==="lw:audio-spectrum"){{
+    if(audioListener&&Array.isArray(d.data)){{try{{audioListener(d.data);}}catch(_e){{}}}}
     return;
   }}
   if(d.type!=="lw:audio")return;
@@ -493,12 +751,63 @@ window.addEventListener("message",function(e){{
   if(typeof d.paused==="boolean")st.paused=d.paused;
   applyAll();
 }});
+function captureThumb(attempt){{
+  requestAnimationFrame(function(){{
+    try{{
+      var src=null,sw=0,sh=0,area=0;
+      var canvases=document.querySelectorAll("canvas");
+      for(var i=0;i<canvases.length;i++){{
+        var c=canvases[i];
+        if(!c||!c.width||!c.height)continue;
+        var a=c.width*c.height;
+        if(a>area){{area=a;src=c;sw=c.width;sh=c.height;}}
+      }}
+      if(!src){{
+        var videos=document.querySelectorAll("video");
+        for(var j=0;j<videos.length;j++){{
+          var v=videos[j];
+          if(v&&v.readyState>=2&&v.videoWidth>0&&v.videoHeight>0){{src=v;sw=v.videoWidth;sh=v.videoHeight;break;}}
+        }}
+      }}
+      if(!src){{
+        var imgs=document.querySelectorAll("img");
+        for(var k=0;k<imgs.length;k++){{
+          var im=imgs[k];
+          if(im&&im.complete&&im.naturalWidth>0&&im.naturalHeight>0){{src=im;sw=im.naturalWidth;sh=im.naturalHeight;break;}}
+        }}
+      }}
+      if(!src||!sw||!sh){{
+        if(attempt<4)setTimeout(function(){{captureThumb(attempt+1);}},800);
+        return;
+      }}
+      var w=Math.min(640,sw),h=Math.max(1,Math.round(w*sh/sw));
+      var out=document.createElement("canvas");
+      out.width=w;out.height=h;
+      var ctx=out.getContext("2d");
+      if(!ctx)return;
+      ctx.drawImage(src,0,0,w,h);
+      var dark=false;
+      try{{
+        var px=ctx.getImageData(0,0,w,h).data;
+        var step=Math.max(4,Math.floor(px.length/400)*4),bright=0;
+        for(var p=0;p<px.length;p+=step){{if(px[p]>6||px[p+1]>6||px[p+2]>6){{bright=1;break;}}}}
+        if(!bright)dark=true;
+      }}catch(_e){{}}
+      if(dark&&attempt<4){{setTimeout(function(){{captureThumb(attempt+1);}},800);return;}}
+      var dataUrl=out.toDataURL("image/jpeg",0.84);
+      if(dataUrl&&dataUrl.indexOf("data:image/")===0){{
+        window.parent.postMessage({{type:"lw:thumb",dataUrl:dataUrl}},"*");
+      }}
+    }}catch(_e){{}}
+  }});
+}}
 if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",applyAll);
 else applyAll();
-}})();</script>"#,
+}})();</script>"##,
         muted = if muted { "true" } else { "false" },
         vol = vol,
         paused = if paused { "true" } else { "false" },
+        initial_props = initial_props,
     )
 }
 
@@ -508,6 +817,7 @@ fn serve_web_html(
     muted: bool,
     volume: f32,
     paused: bool,
+    web_props: &serde_json::Value,
 ) -> std::io::Result<()> {
     let meta = std::fs::metadata(path)?;
     if !meta.is_file() {
@@ -522,7 +832,7 @@ fn serve_web_html(
     let Ok(mut html) = std::fs::read_to_string(path) else {
         return serve_file(request, path, "no-cache", None);
     };
-    let shim = web_audio_shim(muted, volume, paused);
+    let shim = web_audio_shim(muted, volume, paused, web_props);
     let lower = html.to_ascii_lowercase();
     if let Some(head_pos) = lower.find("<head") {
         if let Some(rel_end) = lower[head_pos..].find('>') {
@@ -826,7 +1136,15 @@ fn handle(inner: &Arc<Inner>, token: &str, request: tiny_http::Request) {
                             .map(|r| (r.paused, r.force_mute))
                             .unwrap_or((false, false));
                         let muted = mute_all || force_mute || !w.audio;
-                        let _ = serve_web_html(request, &canon_target, muted, w.volume, paused);
+                        let web_props = crate::we::build_we_props_payload(&w);
+                        let _ = serve_web_html(
+                            request,
+                            &canon_target,
+                            muted,
+                            w.volume,
+                            paused,
+                            &web_props,
+                        );
                     } else {
                         let _ = serve_file(request, &canon_target, "no-cache", None);
                     }
@@ -1009,5 +1327,24 @@ mod tests {
 
         handle.join().unwrap();
         let _ = std::fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn inline_json_escapes_script_breakers_and_shim_contains_hooks() {
+        let val = serde_json::json!({
+            "msg": "</script><script>alert(1)&",
+        });
+        let safe = safe_inline_json(&val);
+        assert!(!safe.contains("</script>"));
+        assert!(safe.contains("\\u003c/script\\u003e"));
+        assert!(safe.contains("\\u0026"));
+
+        let shim = web_audio_shim(false, 0.8, false, &val);
+        assert!(shim.contains("wallpaperPropertyListener"));
+        assert!(shim.contains("lw:pointerdown"));
+        assert!(shim.contains("lw:wheel"));
+        assert!(shim.contains("data-lw-select-menu"));
+        assert!(shim.contains("lw:capture-thumb"));
+        assert!(shim.contains("lw:thumb"));
     }
 }

@@ -43,6 +43,7 @@ pub struct Inner {
     pub media: Mutex<MediaInfo>,
     pub runtime: Mutex<RuntimeInfo>,
     pub video_cache: Mutex<HashMap<String, CachedVideo>>,
+    pub audio_reload_seq: std::sync::atomic::AtomicU64,
 }
 
 impl Inner {

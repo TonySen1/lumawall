@@ -7,5 +7,6 @@ fn main() {
     println!("cargo:rerun-if-changed=icons/128x128@2x.png");
     println!("cargo:rerun-if-changed=tauri.conf.json");
     println!("cargo:rerun-if-changed=wallpapers");
+    println!("cargo:rerun-if-changed=wallpapers/blackhole");
     tauri_build::build()
 }

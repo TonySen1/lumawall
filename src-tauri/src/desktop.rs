@@ -54,6 +54,7 @@ pub struct Payload {
     pub web_url: Option<String>,
     pub scene_preset: Option<String>,
     pub scene_params: serde_json::Value,
+    pub web_props: serde_json::Value,
     pub fit: String,
     pub muted: bool,
     pub volume: f32,
@@ -67,6 +68,7 @@ pub struct Payload {
     pub height: u32,
     pub scale: f64,
     pub thumbnail_hint: Option<String>,
+    pub audio_reload_seq: u64,
 }
 
 fn encode_path(s: &str) -> String {
@@ -124,9 +126,19 @@ pub fn list_monitors(app: &AppHandle) -> Vec<MonitorInfo> {
     monitors
 }
 
-fn revision_of(wp: &Wallpaper, fps: u32, muted: bool) -> String {
+fn revision_of(wp: &Wallpaper, fps: u32, muted: bool, audio_reload_seq: u64) -> String {
+    let reload_tag = if matches!(wp.kind.as_str(), "video" | "web" | "url") {
+        audio_reload_seq
+    } else {
+        0
+    };
+    let web_props_tag = if wp.kind == "web" {
+        serde_json::to_string(&wp.web_props).unwrap_or_default()
+    } else {
+        String::new()
+    };
     format!(
-        "{}:{}:{}:{}:{}:{:.3}:{}",
+        "{}:{}:{}:{}:{}:{:.3}:{}:{}:{}",
         wp.id,
         wp.updated_at,
         if muted { "m" } else { "u" },
@@ -136,7 +148,9 @@ fn revision_of(wp: &Wallpaper, fps: u32, muted: bool) -> String {
         wp.scene
             .as_ref()
             .map(|s| s.params.to_string())
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        web_props_tag,
+        reload_tag,
     )
 }
 
@@ -162,9 +176,10 @@ pub fn build_payload(
     let base = inner.media_base();
     let muted = settings.mute_all || !wp.audio;
     let fps = effective_fps(settings, on_battery);
+    let audio_reload_seq = inner.audio_reload_seq.load(Ordering::Relaxed);
     let mut p = Payload {
         monitor: m.key.clone(),
-        revision: revision_of(wp, fps, muted),
+        revision: revision_of(wp, fps, muted, audio_reload_seq),
         kind: Some(wp.kind.clone()),
         wallpaper_id: Some(wp.id.clone()),
         name: Some(wp.name.clone()),
@@ -173,6 +188,7 @@ pub fn build_payload(
         web_url: None,
         scene_preset: None,
         scene_params: serde_json::Value::Null,
+        web_props: serde_json::Value::Null,
         fit: wp.fit.clone(),
         muted,
         volume: wp.volume,
@@ -186,6 +202,11 @@ pub fn build_payload(
         height: m.height as u32,
         scale: m.scale,
         thumbnail_hint: None,
+        audio_reload_seq: if matches!(wp.kind.as_str(), "video" | "web" | "url") {
+            audio_reload_seq
+        } else {
+            0
+        },
     };
 
     match wp.kind.as_str() {
@@ -209,6 +230,7 @@ pub fn build_payload(
                 encode_path(&wp.id),
                 encode_path(&rel)
             ));
+            p.web_props = crate::we::build_we_props_payload(wp);
         }
         "url" => {
             p.web_url = Some(wp.source.clone());
@@ -294,6 +316,9 @@ fn create_window(
 }
 
 fn destroy_window(app: &AppHandle, label: &str, hwnd: isize) -> Option<isize> {
+    if let Some(hub) = app.try_state::<crate::audio::AudioHub>() {
+        hub.remove_consumer(label);
+    }
     let detached_parent = if hwnd != 0 {
         win32::detach_and_hide(hwnd)
     } else {
@@ -364,6 +389,7 @@ pub fn sync_now(app: &AppHandle, inner: &Arc<Inner>, desktop: &Desktop) {
     let mut detached_parents: Vec<isize> = Vec::new();
     let mut applied: u32 = 0;
     let fps = effective_fps(&settings, on_battery);
+    let audio_reload_seq = inner.audio_reload_seq.load(Ordering::Relaxed);
 
     for (idx, m) in monitors.iter().enumerate() {
         let label = format!("lw-wall-{idx}");
@@ -390,7 +416,7 @@ pub fn sync_now(app: &AppHandle, inner: &Arc<Inner>, desktop: &Desktop) {
         wanted_labels.push(label.clone());
         applied += 1;
         let rect = (m.x, m.y, m.width, m.height);
-        let revision = revision_of(&wp, fps, settings.mute_all || !wp.audio);
+        let revision = revision_of(&wp, fps, settings.mute_all || !wp.audio, audio_reload_seq);
         let mon_paused = paused
             || (settings.fullscreen_action == "pause_per_monitor"
                 && fs_monitors.contains(&m.key));
@@ -597,63 +623,111 @@ fn pointer_position(
     }
 }
 
-#[derive(Default)]
-struct DesktopClick {
-    down: bool,
-    press: Option<((i32, i32), String, String)>,
+fn clamped_position((x, y, w, h): (i32, i32, i32, i32), (cx, cy): (i32, i32)) -> Option<(f64, f64)> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let nx = ((cx - x) as f64 / w as f64).clamp(0.0, 1.0);
+    let ny = ((cy - y) as f64 / h as f64).clamp(0.0, 1.0);
+    Some((nx, ny))
 }
 
-impl DesktopClick {
+#[derive(Debug, PartialEq)]
+enum DesktopPointerEvent {
+    Down { label: String, x: f64, y: f64 },
+    Up { label: String, x: f64, y: f64, click: bool },
+}
+
+struct ActivePress {
+    start: (i32, i32),
+    label: String,
+    revision: String,
+    dragged: bool,
+}
+
+#[derive(Default)]
+struct DesktopPointerState {
+    down: bool,
+    press: Option<ActivePress>,
+}
+
+impl DesktopPointerState {
+    fn active_drag_label(&self) -> Option<&str> {
+        self.press.as_ref().map(|p| p.label.as_str())
+    }
+
     fn sample(
         &mut self,
         down: bool,
         pos: (i32, i32),
         desktop: &Desktop,
         background: impl FnOnce((i32, i32)) -> bool,
-    ) -> Option<(String, f64, f64)> {
-        if let Some(((x, y), ..)) = &self.press {
-            if x.abs_diff(pos.0) > 4 || y.abs_diff(pos.1) > 4 {
-                self.press = None; // 桌面框选或拖动，即使移回原位也不点击。
+    ) -> Option<DesktopPointerEvent> {
+        if let Some(press) = &mut self.press {
+            if press.start.0.abs_diff(pos.0) > 4 || press.start.1.abs_diff(pos.1) > 4 {
+                press.dragged = true;
             }
         }
         if self.down == down {
             return None;
         }
         self.down = down;
-        let press = self.press.take();
-        if !down && press.is_none() {
-            return None;
-        }
-        let (label, revision, (x, y)) = {
-            let slots = desktop.slots.lock().ok()?;
-            slots.values().find_map(|slot| {
-                if slot.pointer_paused || slot.wallpaper_kind != "web" {
-                    return None;
-                }
-                let pt = pointer_position("web", slot.rect, pos)?;
-                Some((slot.label.clone(), slot.revision.clone(), pt))
-            })?
-        };
-        if !background(pos) {
-            return None;
-        }
         if down {
-            self.press = Some((pos, label, revision));
-        } else if let Some((_, start_label, start_revision)) = press {
-            if start_label == label && start_revision == revision {
-                return Some((label, x, y));
+            let (label, revision, (x, y)) = {
+                let slots = desktop.slots.lock().ok()?;
+                slots.values().find_map(|slot| {
+                    if slot.pointer_paused || slot.wallpaper_kind != "web" {
+                        return None;
+                    }
+                    let pt = pointer_position("web", slot.rect, pos)?;
+                    Some((slot.label.clone(), slot.revision.clone(), pt))
+                })?
+            };
+            if !background(pos) {
+                return None;
             }
+            self.press = Some(ActivePress {
+                start: pos,
+                label: label.clone(),
+                revision,
+                dragged: false,
+            });
+            return Some(DesktopPointerEvent::Down { label, x, y });
         }
-        None
+
+        let press = self.press.take()?;
+        let (rect, valid) = {
+            let slots = desktop.slots.lock().ok()?;
+            let Some(slot) = slots.get(&press.label) else {
+                return None;
+            };
+            let ok = !slot.pointer_paused
+                && slot.wallpaper_kind == "web"
+                && slot.revision == press.revision;
+            (slot.rect, ok)
+        };
+        if !valid {
+            return None;
+        }
+        let (x, y) = clamped_position(rect, pos)?;
+        let click =
+            !press.dragged && pointer_position("web", rect, pos).is_some() && background(pos);
+        Some(DesktopPointerEvent::Up {
+            label: press.label,
+            x,
+            y,
+            click,
+        })
     }
 }
 
 pub fn spawn_pointer_loop(app: AppHandle) -> std::io::Result<()> {
+    let wheel_rx = win32::start_wheel_hook();
     std::thread::Builder::new()
         .name("lumawall-pointer".into())
         .spawn(move || {
             win32::init_com_multithreaded();
-            let mut click = DesktopClick {
+            let mut pointer_state = DesktopPointerState {
                 down: true,
                 press: None,
             };
@@ -662,6 +736,7 @@ pub fn spawn_pointer_loop(app: AppHandle) -> std::io::Result<()> {
             loop {
                 let mut active = false;
                 let mut web_cursor = None;
+                let drag_label = pointer_state.active_drag_label().map(str::to_owned);
                 if let Ok(mut slots) = desktop.slots.lock() {
                     let mut cursor = None;
                     for slot in slots.values_mut() {
@@ -677,32 +752,102 @@ pub fn spawn_pointer_loop(app: AppHandle) -> std::io::Result<()> {
                         if slot.wallpaper_kind == "web" {
                             web_cursor = Some(pos);
                         }
-                        if slot.last_pointer == Some(pos) {
+                        let dragging_this = drag_label.as_deref() == Some(slot.label.as_str());
+                        if slot.last_pointer == Some(pos) && !dragging_this {
                             continue;
                         }
-                        slot.last_pointer = Some(pos);
-                        if let Some((x, y)) = pointer_position(&slot.wallpaper_kind, slot.rect, pos)
-                        {
-                            targets.push((slot.label.clone(), x, y));
+                        if slot.last_pointer != Some(pos) {
+                            slot.last_pointer = Some(pos);
+                            let pt = if dragging_this && slot.wallpaper_kind == "web" {
+                                clamped_position(slot.rect, pos)
+                            } else {
+                                pointer_position(&slot.wallpaper_kind, slot.rect, pos)
+                            };
+                            if let Some((x, y)) = pt {
+                                targets.push((
+                                    slot.label.clone(),
+                                    x,
+                                    y,
+                                    if dragging_this { 1 } else { 0 },
+                                ));
+                            }
                         }
                     }
                 }
-                for (label, x, y) in targets.drain(..) {
-                    let _ =
-                        app.emit_to(&label, "lw:pointer", serde_json::json!({ "x": x, "y": y }));
+                win32::set_wheel_hook_active(web_cursor.is_some());
+                for (label, x, y, buttons) in targets.drain(..) {
+                    let _ = app.emit_to(
+                        &label,
+                        "lw:pointer",
+                        serde_json::json!({ "x": x, "y": y, "buttons": buttons }),
+                    );
                 }
                 if let Some(pos) = web_cursor {
-                    if let Some((label, x, y)) =
-                        click.sample(win32::left_down(), pos, &desktop, win32::desktop_background)
-                    {
-                        let _ =
-                            app.emit_to(&label, "lw:click", serde_json::json!({ "x": x, "y": y }));
+                    if let Some(ev) = pointer_state.sample(
+                        win32::left_down(),
+                        pos,
+                        &desktop,
+                        win32::desktop_background,
+                    ) {
+                        match ev {
+                            DesktopPointerEvent::Down { label, x, y } => {
+                                let _ = app.emit_to(
+                                    &label,
+                                    "lw:pointerdown",
+                                    serde_json::json!({ "x": x, "y": y }),
+                                );
+                            }
+                            DesktopPointerEvent::Up { label, x, y, click } => {
+                                let _ = app.emit_to(
+                                    &label,
+                                    "lw:pointerup",
+                                    serde_json::json!({ "x": x, "y": y, "click": click }),
+                                );
+                            }
+                        }
                     }
                 } else {
-                    click = DesktopClick {
+                    pointer_state = DesktopPointerState {
                         down: true,
                         press: None,
                     };
+                }
+                if let Some(rx) = &wheel_rx {
+                    let mut wheel_v: i32 = 0;
+                    let mut wheel_h: i32 = 0;
+                    let mut wheel_pos: Option<(i32, i32)> = None;
+                    while let Ok(w) = rx.try_recv() {
+                        wheel_pos = Some((w.x, w.y));
+                        if w.horizontal {
+                            wheel_h = wheel_h.saturating_add(w.delta);
+                        } else {
+                            wheel_v = wheel_v.saturating_add(w.delta);
+                        }
+                    }
+                    if (wheel_v != 0 || wheel_h != 0) && !win32::ctrl_down() {
+                        if let Some((wx, wy)) = wheel_pos {
+                            let hit = desktop.slots.lock().ok().and_then(|slots| {
+                                slots.values().find_map(|slot| {
+                                    if slot.pointer_paused || slot.wallpaper_kind != "web" {
+                                        return None;
+                                    }
+                                    let pt = pointer_position("web", slot.rect, (wx, wy))?;
+                                    Some((slot.label.clone(), pt))
+                                })
+                            });
+                            if let Some((label, (nx, ny))) = hit {
+                                if win32::desktop_background((wx, wy)) {
+                                    let dy = -(wheel_v as f64) / 120.0 * 100.0;
+                                    let dx = (wheel_h as f64) / 120.0 * 100.0;
+                                    let _ = app.emit_to(
+                                        &label,
+                                        "lw:wheel",
+                                        serde_json::json!({ "x": nx, "y": ny, "deltaX": dx, "deltaY": dy }),
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(if active {
                     16
@@ -716,10 +861,12 @@ pub fn spawn_pointer_loop(app: AppHandle) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod pointer_tests {
-    use super::{pointer_position, Desktop, DesktopClick, Slot};
+    use super::{
+        clamped_position, pointer_position, Desktop, DesktopPointerEvent, DesktopPointerState, Slot,
+    };
 
     #[test]
-    fn click_requires_same_background_without_drag() {
+    fn pointer_handles_click_drag_and_edge_clamp() {
         let desktop = Desktop::default();
         desktop.slots.lock().unwrap().insert(
             "screen".into(),
@@ -735,19 +882,69 @@ mod pointer_tests {
                 last_pointer: None,
             },
         );
-        let mut click = DesktopClick::default();
-        let mut sample = |down, x, hit| click.sample(down, (x, 50), &desktop, |_| hit);
-        assert_eq!(sample(true, 20, true), None);
-        assert_eq!(sample(false, 20, true), Some(("screen".into(), 0.2, 0.5)));
-        assert_eq!(sample(false, 20, true), None);
-        for (start, end) in [(false, true), (true, false)] {
-            sample(true, 20, start);
-            assert_eq!(sample(false, 20, end), None);
-        }
-        sample(true, 20, true);
-        sample(true, 40, true);
-        assert_eq!(sample(false, 20, true), None);
-        sample(true, 20, true);
+        let mut st = DesktopPointerState::default();
+
+        // 原地按下与抬起 -> Down + Up(click: true)
+        assert_eq!(
+            st.sample(true, (20, 50), &desktop, |_| true),
+            Some(DesktopPointerEvent::Down {
+                label: "screen".into(),
+                x: 0.2,
+                y: 0.5,
+            })
+        );
+        assert_eq!(st.active_drag_label(), Some("screen"));
+        assert_eq!(
+            st.sample(false, (20, 50), &desktop, |_| true),
+            Some(DesktopPointerEvent::Up {
+                label: "screen".into(),
+                x: 0.2,
+                y: 0.5,
+                click: true,
+            })
+        );
+        assert_eq!(st.active_drag_label(), None);
+
+        // 非桌面背景按下 -> 忽略
+        assert_eq!(st.sample(true, (20, 50), &desktop, |_| false), None);
+        assert_eq!(st.sample(false, (20, 50), &desktop, |_| true), None);
+
+        // 拖动超过 4px 且拖出图标/边缘 -> Up(click: false) 仍发送以结束拖动
+        assert!(matches!(
+            st.sample(true, (20, 50), &desktop, |_| true),
+            Some(DesktopPointerEvent::Down { .. })
+        ));
+        assert_eq!(st.sample(true, (120, 50), &desktop, |_| true), None);
+        assert_eq!(
+            st.sample(false, (120, 50), &desktop, |_| false),
+            Some(DesktopPointerEvent::Up {
+                label: "screen".into(),
+                x: 1.0,
+                y: 0.5,
+                click: false,
+            })
+        );
+
+        // 原地按下但移到图标上松开 -> click: false
+        assert!(matches!(
+            st.sample(true, (20, 50), &desktop, |_| true),
+            Some(DesktopPointerEvent::Down { .. })
+        ));
+        assert_eq!(
+            st.sample(false, (20, 50), &desktop, |_| false),
+            Some(DesktopPointerEvent::Up {
+                label: "screen".into(),
+                x: 0.2,
+                y: 0.5,
+                click: false,
+            })
+        );
+
+        // revision 变化 -> 取消抬起事件
+        assert!(matches!(
+            st.sample(true, (20, 50), &desktop, |_| true),
+            Some(DesktopPointerEvent::Down { .. })
+        ));
         desktop
             .slots
             .lock()
@@ -755,7 +952,8 @@ mod pointer_tests {
             .get_mut("screen")
             .unwrap()
             .revision = "2".into();
-        assert_eq!(sample(false, 20, true), None);
+        assert_eq!(st.sample(false, (20, 50), &desktop, |_| true), None);
+        assert_eq!(clamped_position((0, 0, 100, 100), (-10, 150)), Some((0.0, 1.0)));
     }
 
     #[test]
@@ -879,6 +1077,7 @@ pub fn needs_resync(monitors: &[MonitorInfo], inner: &Arc<Inner>, desktop: &Desk
 /// 且仅重绘壁纸背景层 WorkerW（绝不触发 SHELLDLL_DefView / SysListView32 重绘，
 /// 彻底避免退出后桌面整理软件的图标布局被刷乱）。
 pub fn shutdown_all(app: &AppHandle, desktop: &Desktop) {
+    win32::stop_wheel_hook();
     let items: Vec<(String, isize)> = desktop
         .slots
         .lock()
@@ -919,6 +1118,9 @@ pub fn shutdown_all(app: &AppHandle, desktop: &Desktop) {
 
     // 退出时始终恢复桌面图标 100% 不透明并释放内存视频缓存
     win32::restore_desktop_icon_opacity();
+    if let Some(hub) = app.try_state::<crate::audio::AudioHub>() {
+        hub.clear_consumers();
+    }
     if let Some(state) = app.try_state::<crate::AppState>() {
         crate::media::clear_video_cache(&state.0);
     }

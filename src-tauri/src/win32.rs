@@ -69,7 +69,12 @@ pub const RDW_UPDATENOW: u32 = 0x0100;
 pub const SMTO_NORMAL: u32 = 0x0000;
 pub const SW_HIDE: i32 = 0;
 pub const WM_CLOSE: u32 = 0x0010;
+pub const WM_QUIT: u32 = 0x0012;
 pub const WM_SPAWN_WORKER: u32 = 0x052C;
+pub const WH_MOUSE_LL: i32 = 14;
+pub const WM_MOUSEWHEEL: usize = 0x020A;
+pub const WM_MOUSEHWHEEL: usize = 0x020E;
+pub const VK_CONTROL: i32 = 0x11;
 pub const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
 pub const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 pub const INVALID_HANDLE_VALUE: isize = -1;
@@ -97,6 +102,35 @@ pub struct ProcessEntry32W {
     pub pcPriClassBase: i32,
     pub dwFlags: u32,
     pub szExeFile: [u16; 260],
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Msg {
+    pub hwnd: Hwnd,
+    pub message: u32,
+    pub wParam: usize,
+    pub lParam: isize,
+    pub time: u32,
+    pub pt: Point,
+    pub lPrivate: u32,
+}
+
+#[repr(C)]
+pub struct MsllHookStruct {
+    pub pt: Point,
+    pub mouseData: u32,
+    pub flags: u32,
+    pub time: u32,
+    pub dwExtraInfo: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WheelEvent {
+    pub horizontal: bool,
+    pub x: i32,
+    pub y: i32,
+    pub delta: i32,
 }
 
 // SHQueryUserNotificationState 返回值
@@ -167,6 +201,16 @@ extern "system" {
     pub fn GetWindowThreadProcessId(hWnd: Hwnd, lpdwProcessId: *mut u32) -> u32;
     pub fn DestroyWindow(hWnd: Hwnd) -> i32;
     pub fn SetLayeredWindowAttributes(hwnd: Hwnd, crKey: u32, bAlpha: u8, dwFlags: u32) -> i32;
+    pub fn SetWindowsHookExW(
+        idHook: i32,
+        lpfn: extern "system" fn(i32, usize, isize) -> isize,
+        hmod: isize,
+        dwThreadId: u32,
+    ) -> isize;
+    pub fn UnhookWindowsHookEx(hhk: isize) -> i32;
+    pub fn CallNextHookEx(hhk: isize, nCode: i32, wParam: usize, lParam: isize) -> isize;
+    pub fn GetMessageW(lpMsg: *mut Msg, hWnd: Hwnd, wMsgFilterMin: u32, wMsgFilterMax: u32) -> i32;
+    pub fn PostThreadMessageW(idThread: u32, Msg: u32, wParam: usize, lParam: isize) -> i32;
 }
 
 #[link(name = "bcrypt")]
@@ -193,6 +237,8 @@ extern "system" {
     pub fn Process32NextW(hSnapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
     pub fn CloseHandle(hObject: isize) -> i32;
     pub fn GetLastError() -> u32;
+    pub fn GetCurrentThreadId() -> u32;
+    pub fn GetModuleHandleW(lpModuleName: *const u16) -> isize;
 }
 
 #[link(name = "winhttp")]
@@ -1298,6 +1344,82 @@ pub fn on_battery() -> bool {
 
 pub fn left_down() -> bool {
     unsafe { GetAsyncKeyState(1) < 0 }
+}
+
+pub fn ctrl_down() -> bool {
+    unsafe { GetAsyncKeyState(VK_CONTROL) < 0 }
+}
+
+static WHEEL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WHEEL_THREAD_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static WHEEL_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<WheelEvent>> =
+    std::sync::OnceLock::new();
+
+extern "system" fn mouse_wheel_hook_proc(code: i32, wparam: usize, lparam: isize) -> isize {
+    if code >= 0
+        && WHEEL_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+        && (wparam == WM_MOUSEWHEEL || wparam == WM_MOUSEHWHEEL)
+        && lparam != 0
+    {
+        unsafe {
+            let info = &*(lparam as *const MsllHookStruct);
+            let delta = ((info.mouseData >> 16) as i16) as i32;
+            if delta != 0 {
+                if let Some(tx) = WHEEL_TX.get() {
+                    let _ = tx.try_send(WheelEvent {
+                        horizontal: wparam == WM_MOUSEHWHEEL,
+                        x: info.pt.x,
+                        y: info.pt.y,
+                        delta,
+                    });
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(0, code, wparam, lparam) }
+}
+
+pub fn set_wheel_hook_active(active: bool) {
+    WHEEL_ACTIVE.store(active, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn start_wheel_hook() -> Option<std::sync::mpsc::Receiver<WheelEvent>> {
+    if WHEEL_TX.get().is_some() {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(64);
+    if WHEEL_TX.set(tx).is_err() {
+        return None;
+    }
+    if std::thread::Builder::new()
+        .name("lumawall-wheel".into())
+        .spawn(move || unsafe {
+            let tid = GetCurrentThreadId();
+            WHEEL_THREAD_ID.store(tid, std::sync::atomic::Ordering::SeqCst);
+            let hmod = GetModuleHandleW(std::ptr::null());
+            let hook = SetWindowsHookExW(WH_MOUSE_LL, mouse_wheel_hook_proc, hmod, 0);
+            if hook != 0 {
+                let mut msg = Msg::default();
+                while GetMessageW(&mut msg, 0, 0, 0) > 0 {}
+                UnhookWindowsHookEx(hook);
+            }
+            WHEEL_THREAD_ID.store(0, std::sync::atomic::Ordering::SeqCst);
+        })
+        .is_err()
+    {
+        return None;
+    }
+    Some(rx)
+}
+
+pub fn stop_wheel_hook() {
+    WHEEL_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    let tid = WHEEL_THREAD_ID.load(std::sync::atomic::Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            PostThreadMessageW(tid, WM_QUIT, 0, 0);
+        }
+    }
 }
 
 // WindowFromPoint 排除普通窗口，UI Automation 区分桌面空白和列表中的图标。

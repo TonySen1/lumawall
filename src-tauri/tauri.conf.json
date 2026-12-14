@@ -39,7 +39,16 @@
     "licenseFile": "../LICENSE",
     "resources": {
       "../LICENSE": "LICENSE",
-      "wallpapers/mountains-and-clouds.mp4": "wallpapers/mountains-and-clouds.mp4"
+      "wallpapers/mountains-and-clouds.mp4": "wallpapers/mountains-and-clouds.mp4",
+      "wallpapers/blackhole/index.html": "wallpapers/blackhole/index.html",
+      "wallpapers/blackhole/style.css": "wallpapers/blackhole/style.css",
+      "wallpapers/blackhole/blackhole.js": "wallpapers/blackhole/blackhole.js",
+      "wallpapers/blackhole/soundscape.js": "wallpapers/blackhole/soundscape.js",
+      "wallpapers/blackhole/wallpaper.js": "wallpapers/blackhole/wallpaper.js",
+      "wallpapers/blackhole/project.json": "wallpapers/blackhole/project.json",
+      "wallpapers/blackhole/thumbs/bh-gargantua.jpg": "wallpapers/blackhole/thumbs/bh-gargantua.jpg",
+      "wallpapers/blackhole/thumbs/bh-grandgousier.jpg": "wallpapers/blackhole/thumbs/bh-grandgousier.jpg",
+      "wallpapers/blackhole/thumbs/bh-pantagruel.jpg": "wallpapers/blackhole/thumbs/bh-pantagruel.jpg"
     },
     "icon": [
       "icons/32x32.png",

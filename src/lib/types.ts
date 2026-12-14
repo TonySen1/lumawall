@@ -9,6 +9,26 @@ export interface SceneConfig {
   params: Record<string, SceneParamValue>;
 }
 
+export interface WePropertyOption {
+  label: string;
+  value: unknown;
+  localized_label?: Record<string, string>;
+}
+
+export interface WeProperty {
+  key: string;
+  type: "slider" | "bool" | "combo" | "color" | "text";
+  text: string;
+  localized_text?: Record<string, string>;
+  value: unknown;
+  min?: number | null;
+  max?: number | null;
+  step?: number | null;
+  precision?: number | null;
+  options: WePropertyOption[];
+  order: number;
+}
+
 export interface Wallpaper {
   id: string;
   name: string;
@@ -26,6 +46,7 @@ export interface Wallpaper {
   accent: string | null;
   has_preview: boolean;
   missing: boolean;
+  web_props?: Record<string, unknown>;
 }
 
 export type AntiAliasingMode = "none" | "msaa2" | "msaa4" | "msaa8";
@@ -33,6 +54,27 @@ export type FullscreenAction = "keep" | "pause_per_monitor" | "pause_all" | "sto
 export type AudioReaction = "mute" | "keep" | "pause";
 export type VideoLoadMode = "disk" | "memory";
 export type ThemeMode = "dark" | "light";
+
+export interface AudioDevice {
+  id: string;
+  name: string;
+  flow: "render" | "capture";
+  is_default: boolean;
+}
+
+export interface AudioSpectrumEvent {
+  bands: number[];
+  level: number;
+  bass: number;
+  mid: number;
+  treble: number;
+}
+
+export interface AudioMeterEvent {
+  level: number;
+  gated: boolean;
+  active: boolean;
+}
 
 export interface Settings {
   autostart: boolean;
@@ -53,6 +95,10 @@ export interface Settings {
   theme_mode: ThemeMode;
   theme_follow_video: boolean;
   update_url: string;
+  audio_input_device: string;
+  audio_recording_volume: number;
+  audio_recording_threshold: number;
+  audio_reload_on_device_change: boolean;
 }
 
 export interface UpdateCheckResult {
@@ -121,6 +167,7 @@ export interface Payload {
   web_url: string | null;
   scene_preset: string | null;
   scene_params: Record<string, SceneParamValue>;
+  web_props?: Record<string, { value: unknown }> | null;
   fit: string;
   muted: boolean;
   volume: number;
@@ -134,6 +181,7 @@ export interface Payload {
   height: number;
   scale: number;
   thumbnail_hint: string | null;
+  audio_reload_seq?: number;
 }
 
 export const KIND_LABEL: Record<Kind, string> = {

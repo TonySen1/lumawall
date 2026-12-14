@@ -1,6 +1,7 @@
 //! LumaWall 主进程：命令层、托盘、运行时看门狗。
 
 mod app;
+mod audio;
 mod desktop;
 mod media;
 mod store;
@@ -39,6 +40,8 @@ pub struct WallpaperPatch {
     pub audio: Option<bool>,
     #[serde(alias = "scene_params")]
     pub scene_params: Option<serde_json::Value>,
+    #[serde(alias = "web_props")]
+    pub web_props: Option<serde_json::Map<String, serde_json::Value>>,
     pub tags: Option<Vec<String>>,
     pub accent: Option<String>,
     pub description: Option<String>,
@@ -82,6 +85,14 @@ pub struct SettingsPatch {
     pub theme_follow_video: Option<bool>,
     #[serde(alias = "update_url")]
     pub update_url: Option<String>,
+    #[serde(alias = "audio_input_device")]
+    pub audio_input_device: Option<String>,
+    #[serde(alias = "audio_recording_volume")]
+    pub audio_recording_volume: Option<u16>,
+    #[serde(alias = "audio_recording_threshold")]
+    pub audio_recording_threshold: Option<u8>,
+    #[serde(alias = "audio_reload_on_device_change")]
+    pub audio_reload_on_device_change: Option<bool>,
 }
 
 fn notify(app: &AppHandle, inner: &Arc<Inner>) -> Result<(), String> {
@@ -198,6 +209,20 @@ fn get_runtime(state: State<'_, AppState>) -> RuntimeInfo {
 #[tauri::command]
 fn get_media(state: State<'_, AppState>) -> media::MediaInfo {
     state.0.media.lock().map(|m| m.clone()).unwrap_or_default()
+}
+
+#[tauri::command]
+fn get_web_properties(state: State<'_, AppState>, id: String) -> Vec<we::WeProperty> {
+    let wp = state
+        .0
+        .store
+        .lock()
+        .ok()
+        .and_then(|d| d.get(&id).cloned());
+    match wp {
+        Some(w) => we::read_web_properties(&w),
+        None => Vec::new(),
+    }
 }
 
 // ---------------------------------------------------------------- 壁纸库命令
@@ -337,6 +362,7 @@ fn add_scene(
         accent,
         has_preview: false,
         missing: false,
+        web_props: serde_json::Map::new(),
     };
     {
         let mut data = inner.store.lock().map_err(|e| e.to_string())?;
@@ -388,6 +414,9 @@ fn update_wallpaper(
                     })
                 }
             }
+        }
+        if let Some(v) = patch.web_props {
+            wp.web_props = v;
         }
         wp.updated_at = store::now_ms();
     }
@@ -571,6 +600,7 @@ fn update_settings(
 
     let mut clear_cache = false;
     let mut new_opacity: Option<u8> = None;
+    let settings_snapshot: store::Settings;
     {
         let mut data = inner.store.lock().map_err(|e| e.to_string())?;
         let s = &mut data.settings;
@@ -661,6 +691,23 @@ fn update_settings(
                 trimmed.to_string()
             };
         }
+        if let Some(v) = patch.audio_input_device {
+            s.audio_input_device = v;
+        }
+        if let Some(v) = patch.audio_recording_volume {
+            s.audio_recording_volume = v.min(200);
+        }
+        if let Some(v) = patch.audio_recording_threshold {
+            s.audio_recording_threshold = v.min(100);
+        }
+        if let Some(v) = patch.audio_reload_on_device_change {
+            s.audio_reload_on_device_change = v;
+        }
+        settings_snapshot = s.clone();
+    }
+
+    if let Some(hub) = app.try_state::<audio::AudioHub>() {
+        hub.apply_settings(&settings_snapshot);
     }
 
     if clear_cache {
@@ -1029,6 +1076,30 @@ fn show_panel(app: AppHandle) {
     }
 }
 
+#[tauri::command]
+fn get_audio_devices() -> Vec<audio::AudioDevice> {
+    audio::list_audio_devices()
+}
+
+#[tauri::command]
+fn preview_audio_params(
+    hub: State<'_, audio::AudioHub>,
+    recording_volume: u16,
+    recording_threshold: u8,
+) {
+    hub.preview_params(recording_volume, recording_threshold);
+}
+
+#[tauri::command]
+fn set_audio_consumer(window: tauri::Window, hub: State<'_, audio::AudioHub>, active: bool) {
+    hub.set_consumer(window.label(), active);
+}
+
+#[tauri::command]
+fn set_audio_meter_active(hub: State<'_, audio::AudioHub>, active: bool) {
+    hub.set_meter_active(active);
+}
+
 // ---------------------------------------------------------------- 运行时看门狗
 
 fn spawn_watchdog(app: AppHandle) {
@@ -1365,12 +1436,15 @@ pub fn run() {
                 store::seed(&mut store);
             }
             let resources = app.path().resource_dir()?;
-            if store::seed_video(&mut store.data, &resources) || empty {
+            let seeded_video = store::seed_video(&mut store.data, &resources);
+            let seeded_bh = store::seed_blackhole(&mut store.data, &resources, &thumbs_dir);
+            if seeded_video || seeded_bh || empty {
                 store.save()?;
             }
             let store_path = store.path.clone();
 
             let start_hidden_setting = store.data.settings.start_hidden;
+            let initial_settings = store.data.settings.clone();
 
             let inner = Arc::new(Inner {
                 store: Mutex::new(store.data),
@@ -1381,6 +1455,7 @@ pub fn run() {
                 media: Mutex::new(media::MediaInfo::default()),
                 runtime: Mutex::new(RuntimeInfo::default()),
                 video_cache: Mutex::new(HashMap::new()),
+                audio_reload_seq: std::sync::atomic::AtomicU64::new(0),
             });
 
             if let Ok(info) = media::start(inner.clone()) {
@@ -1391,6 +1466,7 @@ pub fn run() {
 
             app.manage(AppState(inner.clone()));
             app.manage(Desktop::default());
+            app.manage(audio::AudioHub::new(&initial_settings));
 
             // 控制面板窗口外观
             if let Some(main) = app.get_webview_window("main") {
@@ -1421,7 +1497,8 @@ pub fn run() {
             }
 
             desktop::spawn_pointer_loop(handle.clone())?;
-            spawn_watchdog(handle);
+            spawn_watchdog(handle.clone());
+            audio::spawn_audio_loop(handle);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1439,6 +1516,7 @@ pub fn run() {
             get_runtime,
             wallpaper_ready,
             get_media,
+            get_web_properties,
             import_path,
             import_many,
             add_url,
@@ -1460,6 +1538,10 @@ pub fn run() {
             open_external_url,
             quit_app,
             show_panel,
+            get_audio_devices,
+            preview_audio_params,
+            set_audio_consumer,
+            set_audio_meter_active,
         ])
         .build(tauri::generate_context!())
         .expect("LumaWall 启动失败")

@@ -78,9 +78,18 @@ export function displayWallpaper(w: Wallpaper): Wallpaper {
   if (w.kind !== "scene") {
     return {
       ...w,
-      name: w.id === "builtin-mountains" && w.name === "高山与云" ? t("高山与云") : w.name,
+      name:
+        w.id === "builtin-mountains" && w.name === "高山与云"
+          ? t("高山与云")
+          : w.id === "builtin-blackhole" && w.name === "黑洞"
+            ? t("黑洞")
+            : w.name,
       tags: w.tags.map(tag => ["视频", "网页", "图片", "在线"].includes(tag) ? t(tag) : tag),
-      description: w.description === "来自 Wallpaper Engine 工程" ? t(w.description) : w.description,
+      description:
+        w.description === "来自 Wallpaper Engine 工程" ||
+        w.description === "引力透镜黑洞与吸积盘实时渲染"
+          ? t(w.description)
+          : w.description,
     };
   }
   const preset = findPreset(w.scene?.preset ?? w.source);

@@ -1,14 +1,16 @@
 import { t } from "../lib/i18n";
+import { translateWeText } from "../lib/weI18n";
 import { Interactions } from "./Interactions";
 import { useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   assign,
+  getWebProperties,
   removeWallpaper,
   revealWallpaperSource,
   updateSettings,
   updateWallpaper,
 } from "../lib/api";
-import type { AppState, Wallpaper } from "../lib/types";
+import type { AppState, Wallpaper, WeProperty } from "../lib/types";
 import { KIND_LABEL } from "../lib/types";
 import { findPreset } from "../scene";
 import type { ToastTone } from "./Toasts";
@@ -25,9 +27,35 @@ import {
   IconVolume,
   IconX,
 } from "./icons";
-import { Badge, Button, Field, IconButton, Segmented, Slider, Toggle, cx } from "./ui";
+import { Badge, Button, Field, IconButton, Segmented, Slider, TextInput, Toggle, cx } from "./ui";
 
 const videoResolutionCache = new Map<string, { width: number; height: number }>();
+
+function weColorToHex(raw: string): string {
+  const parts = raw
+    .trim()
+    .split(/\s+/)
+    .map((n) => Number(n));
+  if (parts.length < 3 || parts.slice(0, 3).some((n) => !Number.isFinite(n))) {
+    return "#ffffff";
+  }
+  const toByte = (v: number) =>
+    Math.max(0, Math.min(255, Math.round(v * 255)))
+      .toString(16)
+      .padStart(2, "0");
+  return `#${toByte(parts[0])}${toByte(parts[1])}${toByte(parts[2])}`;
+}
+
+function hexToWeColor(hex: string): string {
+  const clean = hex.replace(/^#/, "");
+  if (clean.length !== 6) return "1 1 1";
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  if (![r, g, b].every(Number.isFinite)) return "1 1 1";
+  const fmt = (n: number) => Number(n.toFixed(4)).toString();
+  return `${fmt(r)} ${fmt(g)} ${fmt(b)}`;
+}
 
 export function DetailPanel({
   state,
@@ -58,7 +86,37 @@ export function DetailPanel({
   const [params, setParams] = useState<Record<string, unknown>>(
     (wallpaper.scene?.params ?? {}) as Record<string, unknown>,
   );
+  const [webProps, setWebProps] = useState<Record<string, unknown>>(
+    (wallpaper.web_props ?? {}) as Record<string, unknown>,
+  );
+  const [weProperties, setWeProperties] = useState<WeProperty[]>([]);
   const [confirmDelete, setConfirmDelete] = useState(false);
+
+  useEffect(() => {
+    setName(wallpaper.name);
+    setVolume(wallpaper.volume);
+    setParams((wallpaper.scene?.params ?? {}) as Record<string, unknown>);
+    setWebProps((wallpaper.web_props ?? {}) as Record<string, unknown>);
+    setConfirmDelete(false);
+  }, [wallpaper.id]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (wallpaper.kind !== "web") {
+      setWeProperties([]);
+      return;
+    }
+    void getWebProperties(wallpaper.id)
+      .then((list) => {
+        if (!cancelled) setWeProperties(list);
+      })
+      .catch(() => {
+        if (!cancelled) setWeProperties([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [wallpaper.id, wallpaper.kind, wallpaper.updated_at]);
 
   // 防抖写盘：拖动滑块 / 拾色器时本地预览 0ms 响应，后端落盘与桌面同步防抖合并
   const pendingPatchRef = useRef<Record<string, unknown> | null>(null);
@@ -525,6 +583,216 @@ export function DetailPanel({
                           ? String(Math.round(v))
                           : v.toFixed(2)
                       }
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        {/* 网页壁纸工程参数 (Wallpaper Engine project.json) */}
+        {wallpaper.kind === "web" && weProperties.length > 0 && (
+          <section className="surface-card rounded-[14px] p-3.5">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <div>
+                <p className="text-[12px] font-medium text-text">{t("网页壁纸参数")}</p>
+                <p className="text-[11px] text-faint">{t("来自 Wallpaper Engine 工程属性")}</p>
+              </div>
+              <button
+                onClick={() => {
+                  setWebProps({});
+                  pendingPatchRef.current = null;
+                  if (debounceTimerRef.current !== null) {
+                    window.clearTimeout(debounceTimerRef.current);
+                    debounceTimerRef.current = null;
+                  }
+                  void saveNow({ webProps: {} });
+                }}
+                className="inline-flex h-7 items-center gap-1 rounded-[8px] border border-line bg-chip px-2 text-[11px] text-muted transition-colors hover:bg-chip-hover hover:text-text"
+                title={t("恢复全部默认参数")}
+              >
+                <IconRestore size={11} />
+                {t("重置")}
+              </button>
+            </div>
+
+            <div className="flex flex-col gap-3">
+              {weProperties.map((prop) => {
+                const hasOverride = Object.prototype.hasOwnProperty.call(webProps, prop.key);
+                const raw = hasOverride ? webProps[prop.key] : prop.value;
+                const displayLabel = translateWeText(prop.text, prop.localized_text, prop.key);
+
+                const resetOne = () => {
+                  const next = { ...webProps };
+                  delete next[prop.key];
+                  setWebProps(next);
+                  scheduleSave({ webProps: next });
+                };
+
+                if (prop.type === "bool") {
+                  return (
+                    <div key={prop.key} className="flex items-center justify-between gap-3">
+                      <span className="min-w-0 flex-1 text-[12px] leading-snug text-muted">
+                        {displayLabel}
+                      </span>
+                      <Toggle
+                        label={displayLabel}
+                        checked={Boolean(raw)}
+                        onChange={(v) => {
+                          const next = { ...webProps, [prop.key]: v };
+                          setWebProps(next);
+                          void saveNow({ webProps: next }, true);
+                        }}
+                      />
+                    </div>
+                  );
+                }
+
+                if (prop.type === "color") {
+                  const hex = weColorToHex(String(raw ?? "1 1 1"));
+                  return (
+                    <div key={prop.key} className="flex items-center justify-between gap-3">
+                      <span className="min-w-0 flex-1 text-[12px] leading-snug text-muted">
+                        {displayLabel}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          disabled={!hasOverride}
+                          title={t("恢复默认值")}
+                          aria-label={t("重置{0}", displayLabel)}
+                          className="rounded-md p-1 text-muted hover:bg-chip-hover hover:text-text disabled:opacity-30"
+                          onClick={resetOne}
+                        >
+                          <IconRestore size={13} />
+                        </button>
+                        <span className="font-mono text-[11px] uppercase text-faint">{hex}</span>
+                        <input
+                          type="color"
+                          aria-label={displayLabel}
+                          value={hex}
+                          onChange={(e) => {
+                            const next = { ...webProps, [prop.key]: hexToWeColor(e.target.value) };
+                            setWebProps(next);
+                            scheduleSave({ webProps: next });
+                          }}
+                          className="lw-color h-7 w-10 rounded-[7px] border border-line-strong"
+                        />
+                      </div>
+                    </div>
+                  );
+                }
+
+                if (prop.type === "combo") {
+                  const strVal = String(raw ?? "");
+                  return (
+                    <div key={prop.key}>
+                      <div className="mb-1 flex items-center justify-between gap-2">
+                        <span className="min-w-0 flex-1 text-[12px] leading-snug text-muted">
+                          {displayLabel}
+                        </span>
+                        <button
+                          disabled={!hasOverride}
+                          title={t("恢复默认值")}
+                          aria-label={t("重置{0}", displayLabel)}
+                          className="rounded-md p-1 text-muted hover:bg-chip-hover hover:text-text disabled:opacity-30"
+                          onClick={resetOne}
+                        >
+                          <IconRestore size={13} />
+                        </button>
+                      </div>
+                      <select
+                        aria-label={displayLabel}
+                        value={strVal}
+                        onChange={(e) => {
+                          const matched = prop.options.find(
+                            (o) => String(o.value) === e.target.value,
+                          );
+                          const next = {
+                            ...webProps,
+                            [prop.key]: matched ? matched.value : e.target.value,
+                          };
+                          setWebProps(next);
+                          void saveNow({ webProps: next }, true);
+                        }}
+                        className="h-9 w-full rounded-[10px] border border-line-strong bg-field px-2.5 text-[12.5px] text-text transition-colors focus:border-brand-soft/60 focus:outline-none"
+                      >
+                        {prop.options.map((opt) => (
+                          <option key={String(opt.value)} value={String(opt.value)}>
+                            {translateWeText(opt.label, opt.localized_label)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  );
+                }
+
+                if (prop.type === "text") {
+                  return (
+                    <div key={prop.key}>
+                      <div className="mb-1 flex items-center justify-between gap-2">
+                        <span className="min-w-0 flex-1 text-[12px] leading-snug text-muted">
+                          {displayLabel}
+                        </span>
+                        <button
+                          disabled={!hasOverride}
+                          title={t("恢复默认值")}
+                          aria-label={t("重置{0}", displayLabel)}
+                          className="rounded-md p-1 text-muted hover:bg-chip-hover hover:text-text disabled:opacity-30"
+                          onClick={resetOne}
+                        >
+                          <IconRestore size={13} />
+                        </button>
+                      </div>
+                      <TextInput
+                        value={String(raw ?? "")}
+                        onChange={(v) => {
+                          const next = { ...webProps, [prop.key]: v };
+                          setWebProps(next);
+                          scheduleSave({ webProps: next });
+                        }}
+                      />
+                    </div>
+                  );
+                }
+
+                const min = prop.min ?? 0;
+                const max = prop.max ?? 1;
+                const step = prop.step ?? (max - min <= 5 ? 0.01 : 1);
+                const decimals =
+                  prop.precision !== null && prop.precision !== undefined
+                    ? Math.min(4, prop.precision)
+                    : max - min > 5
+                      ? 0
+                      : 2;
+                return (
+                  <div key={prop.key}>
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <span className="min-w-0 flex-1 text-[12px] leading-snug text-muted">
+                        {displayLabel}
+                      </span>
+                      <button
+                        disabled={!hasOverride}
+                        title={t("恢复默认值 {0}", String(prop.value))}
+                        aria-label={t("重置{0}", displayLabel)}
+                        className="rounded-md p-1 text-muted hover:bg-chip-hover hover:text-text disabled:opacity-30"
+                        onClick={resetOne}
+                      >
+                        <IconRestore size={13} />
+                      </button>
+                    </div>
+                    <Slider
+                      label={displayLabel}
+                      value={Number(raw ?? min)}
+                      min={min}
+                      max={max}
+                      step={step}
+                      onChange={(v) => {
+                        const next = { ...webProps, [prop.key]: v };
+                        setWebProps(next);
+                        scheduleSave({ webProps: next });
+                      }}
+                      format={(v) => (decimals === 0 ? String(Math.round(v)) : v.toFixed(decimals))}
                     />
                   </div>
                 );

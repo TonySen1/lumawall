@@ -7,16 +7,22 @@ import githubIcon from "../assets/github.png";
 import {
   checkUpdate,
   DEFAULT_REPO_URL,
+  getAudioDevices,
+  listen,
   openExternalUrl,
+  previewAudioParams,
   previewDesktopIconOpacity,
   quitApp,
   revealDataDir,
+  setAudioMeterActive,
   updateSettings,
 } from "../lib/api";
 import type { ThemeInfo } from "../lib/theme";
 import type {
   AntiAliasingMode,
   AppState,
+  AudioDevice,
+  AudioMeterEvent,
   AudioReaction,
   FullscreenAction,
   Settings,
@@ -40,6 +46,7 @@ import {
   IconRestore,
   IconSearch,
   IconShield,
+  IconVolume,
   IconX,
 } from "./icons";
 import { Badge, Button, Segmented, Slider, Toggle, cx } from "./ui";
@@ -155,6 +162,60 @@ export function SettingsView({
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [audioDevices, setAudioDevices] = useState<AudioDevice[]>([]);
+  const [loadingAudioDevices, setLoadingAudioDevices] = useState(false);
+  const [recVolume, setRecVolume] = useState<number>(s.audio_recording_volume ?? 100);
+  const [recThreshold, setRecThreshold] = useState<number>(s.audio_recording_threshold ?? 0);
+  const [audioMeter, setAudioMeter] = useState<AudioMeterEvent>({ level: 0, gated: false, active: false });
+  const draggingAudioRef = useRef(false);
+
+  useEffect(() => {
+    if (!draggingAudioRef.current) {
+      setRecVolume(s.audio_recording_volume ?? 100);
+    }
+  }, [s.audio_recording_volume]);
+
+  useEffect(() => {
+    if (!draggingAudioRef.current) {
+      setRecThreshold(s.audio_recording_threshold ?? 0);
+    }
+  }, [s.audio_recording_threshold]);
+
+  const loadAudioDevices = async () => {
+    setLoadingAudioDevices(true);
+    try {
+      const list = await getAudioDevices();
+      setAudioDevices(list);
+    } catch {
+      /* 忽略设备枚举异常 */
+    } finally {
+      setLoadingAudioDevices(false);
+    }
+  };
+
+  useEffect(() => {
+    let alive = true;
+    void loadAudioDevices();
+    void setAudioMeterActive(true);
+    const unsubs: Array<() => void> = [];
+    void listen("lw:audio-devices-changed", () => {
+      if (alive) void loadAudioDevices();
+    }).then((un) => {
+      if (alive) unsubs.push(un);
+      else un();
+    });
+    void listen<AudioMeterEvent>("lw:audio-meter", (ev) => {
+      if (alive) setAudioMeter(ev);
+    }).then((un) => {
+      if (alive) unsubs.push(un);
+      else un();
+    });
+    return () => {
+      alive = false;
+      void setAudioMeterActive(false);
+      unsubs.forEach((u) => u());
+    };
+  }, []);
 
   useEffect(() => {
     if (!draggingOpacityRef.current && pendingCommitRef.current === null) {
@@ -601,12 +662,246 @@ export function SettingsView({
             onChange={(v) => void patch({ pause_on_maximized: v })}
           />
         </Row>
+      </Section>
 
-        <Row title={t("全局静音")} desc={t("强制关闭所有视频与网页壁纸的声音输出")}>
+      <Section title={t("音频")} icon={<IconVolume size={14} />}>
+        <Row
+          title={t("音频输出")}
+          desc={t("开启视频与网页壁纸的声音输出；关闭后将全局静音")}
+        >
           <Toggle
-            label={t("全局静音")}
-            checked={s.mute_all}
-            onChange={(v) => void patch({ mute_all: v })}
+            label={t("音频输出")}
+            checked={!s.mute_all}
+            onChange={(v) => void patch({ mute_all: !v })}
+          />
+        </Row>
+
+        <Row
+          title={t("音频输入设备")}
+          desc={t("选择用于音频响应壁纸的声音采集源（支持扬声器回环与麦克风）")}
+        >
+          <div className="flex items-center gap-1.5">
+            <div className="relative">
+              <select
+                aria-label={t("音频输入设备")}
+                value={s.audio_input_device ?? ""}
+                onChange={(e) => void patch({ audio_input_device: e.currentTarget.value })}
+                className="h-9 min-w-[220px] max-w-[280px] appearance-none truncate rounded-[10px] border border-line-strong bg-field pl-3 pr-8 text-[12.5px] text-text transition-colors hover:border-brand-soft/40 focus:border-brand-soft/60 focus:outline-none"
+              >
+                {(() => {
+                  const renderDevices = audioDevices.filter((d) => d.flow === "render");
+                  const captureDevices = audioDevices.filter((d) => d.flow === "capture");
+                  const defaultRender = renderDevices.find((d) => d.is_default);
+                  const savedId = s.audio_input_device ?? "";
+                  const hasSaved = !savedId || audioDevices.some((d) => d.id === savedId);
+                  return (
+                    <>
+                      <option value="">
+                        {defaultRender
+                          ? t("默认（{0}）", defaultRender.name)
+                          : t("默认设备")}
+                      </option>
+                      {!hasSaved && (
+                        <option value={savedId}>{t("已保存设备（当前不可用）")}</option>
+                      )}
+                      {renderDevices.length > 0 && (
+                        <optgroup label={t("输出设备（回环录制）")}>
+                          {renderDevices.map((d) => (
+                            <option key={d.id} value={d.id}>
+                              {d.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {captureDevices.length > 0 && (
+                        <optgroup label={t("输入设备（麦克风）")}>
+                          {captureDevices.map((d) => (
+                            <option key={d.id} value={d.id}>
+                              {d.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </>
+                  );
+                })()}
+              </select>
+              <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-faint">
+                <IconChevron size={14} />
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadAudioDevices()}
+              disabled={loadingAudioDevices}
+              aria-label={t("刷新音频设备列表")}
+              title={t("刷新音频设备列表")}
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-line-strong bg-field text-muted transition-colors hover:border-brand-soft/40 hover:text-text disabled:opacity-45"
+            >
+              <IconRefresh size={14} className={loadingAudioDevices ? "animate-spin" : undefined} />
+            </button>
+          </div>
+        </Row>
+
+        <Row
+          title={t("录音音量")}
+          desc={t("调整音频响应采集的输入增益（0–200%，默认 100%）")}
+        >
+          <div className="flex w-[264px] items-center gap-2">
+            <button
+              type="button"
+              className="rounded-md p-1 text-muted hover:bg-chip disabled:opacity-35"
+              aria-label={t("恢复录音音量默认值")}
+              title={t("恢复到 100")}
+              disabled={recVolume === 100}
+              onClick={() => {
+                draggingAudioRef.current = false;
+                setRecVolume(100);
+                void previewAudioParams(100, recThreshold);
+                void patch({ audio_recording_volume: 100 });
+              }}
+            >
+              <IconRestore size={14} />
+            </button>
+            <div className="min-w-0 flex-1">
+              <Slider
+                label={t("录音音量")}
+                value={recVolume}
+                min={0}
+                max={200}
+                step={1}
+                onChange={(v) => {
+                  const rounded = Math.round(v);
+                  draggingAudioRef.current = true;
+                  setRecVolume(rounded);
+                  void previewAudioParams(rounded, recThreshold);
+                }}
+                onCommit={(v) => {
+                  const rounded = Math.round(Math.min(200, Math.max(0, v)));
+                  draggingAudioRef.current = false;
+                  setRecVolume(rounded);
+                  void previewAudioParams(rounded, recThreshold);
+                  void patch({ audio_recording_volume: rounded });
+                }}
+                format={(v) => `${Math.round(v)}%`}
+              />
+            </div>
+            <input
+              type="number"
+              min={0}
+              max={200}
+              aria-label={t("录音音量数值")}
+              value={recVolume}
+              onChange={(e) => {
+                const n = Number(e.currentTarget.value);
+                if (!Number.isFinite(n)) return;
+                const clamped = Math.round(Math.min(200, Math.max(0, n)));
+                setRecVolume(clamped);
+                void previewAudioParams(clamped, recThreshold);
+              }}
+              onBlur={() => void patch({ audio_recording_volume: recVolume })}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") e.currentTarget.blur();
+              }}
+              className="h-7 w-13 shrink-0 rounded-[7px] border border-line-strong bg-field px-1.5 text-center font-mono text-[11.5px] text-text tabular-nums focus:border-brand-soft/60 focus:outline-none"
+            />
+          </div>
+        </Row>
+
+        <Row
+          title={t("录音阈值")}
+          desc={t("低于此电平的环境底噪将被忽略，防止静止画面随底噪抖动（0–100）")}
+        >
+          <div className="flex w-[264px] flex-col gap-1">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                className="rounded-md p-1 text-muted hover:bg-chip disabled:opacity-35"
+                aria-label={t("恢复录音阈值默认值")}
+                title={t("恢复到 0")}
+                disabled={recThreshold === 0}
+                onClick={() => {
+                  draggingAudioRef.current = false;
+                  setRecThreshold(0);
+                  void previewAudioParams(recVolume, 0);
+                  void patch({ audio_recording_threshold: 0 });
+                }}
+              >
+                <IconRestore size={14} />
+              </button>
+              <div className="min-w-0 flex-1">
+                <Slider
+                  label={t("录音阈值")}
+                  value={recThreshold}
+                  min={0}
+                  max={100}
+                  step={1}
+                  onChange={(v) => {
+                    const rounded = Math.round(v);
+                    draggingAudioRef.current = true;
+                    setRecThreshold(rounded);
+                    void previewAudioParams(recVolume, rounded);
+                  }}
+                  onCommit={(v) => {
+                    const rounded = Math.round(Math.min(100, Math.max(0, v)));
+                    draggingAudioRef.current = false;
+                    setRecThreshold(rounded);
+                    void previewAudioParams(recVolume, rounded);
+                    void patch({ audio_recording_threshold: rounded });
+                  }}
+                  format={(v) => `${Math.round(v)}`}
+                />
+              </div>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                aria-label={t("录音阈值数值")}
+                value={recThreshold}
+                onChange={(e) => {
+                  const n = Number(e.currentTarget.value);
+                  if (!Number.isFinite(n)) return;
+                  const clamped = Math.round(Math.min(100, Math.max(0, n)));
+                  setRecThreshold(clamped);
+                  void previewAudioParams(recVolume, clamped);
+                }}
+                onBlur={() => void patch({ audio_recording_threshold: recThreshold })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") e.currentTarget.blur();
+                }}
+                className="h-7 w-13 shrink-0 rounded-[7px] border border-line-strong bg-field px-1.5 text-center font-mono text-[11.5px] text-text tabular-nums focus:border-brand-soft/60 focus:outline-none"
+              />
+            </div>
+            <div
+              className="relative ml-7 mr-[58px] h-1 overflow-hidden rounded-full bg-field"
+              title={t("实时输入电平")}
+            >
+              <div
+                className={cx(
+                  "h-full rounded-full transition-[width] duration-75",
+                  audioMeter.gated ? "bg-muted/50" : "bg-ok/80",
+                )}
+                style={{ width: `${Math.round(Math.min(100, Math.max(0, audioMeter.level * 100)))}%` }}
+              />
+              {recThreshold > 0 && (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-0 bottom-0 w-[1.5px] bg-warn"
+                  style={{ left: `${recThreshold}%` }}
+                />
+              )}
+            </div>
+          </div>
+        </Row>
+
+        <Row
+          title={t("更改输出设备时重新加载")}
+          desc={t("切换扬声器或耳机等系统默认输出设备时，自动重新加载壁纸音频与采集通道")}
+        >
+          <Toggle
+            label={t("更改输出设备时重新加载")}
+            checked={s.audio_reload_on_device_change ?? true}
+            onChange={(v) => void patch({ audio_reload_on_device_change: v })}
           />
         </Row>
       </Section>

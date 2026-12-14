@@ -1,0 +1,194 @@
+{
+	"contentrating" : "Everyone",
+	"description" : "A black hole with a glowing disk of gas, its light bent round the hole as gravity really bends it. The black-hole look from “Still”, on its own: three looks (Gargantua, Pantagruel, Grandgousier) and every slider that tunes them, in the button at the top right.",
+	"file" : "index.html",
+	"general" : 
+	{
+		"properties" : 
+		{
+			"bhbrightness" : 
+			{
+				"editable" : true,
+				"index" : 2,
+				"max" : 1,
+				"min" : 0,
+				"order" : 102,
+				"precision" : 3,
+				"text" : "Brightness (0 = 25%, 0.5625 = 119%, 1 = 400%)",
+				"type" : "slider",
+				"value" : 0.5625
+			},
+			"bhdiskspeed" : 
+			{
+				"editable" : true,
+				"index" : 3,
+				"max" : 1,
+				"min" : 0,
+				"order" : 103,
+				"precision" : 3,
+				"text" : "Disk speed (0 = still, 1 = 4×)",
+				"type" : "slider",
+				"value" : 0.25
+			},
+			"bhmusicglow" : 
+			{
+				"editable" : true,
+				"index" : 7,
+				"max" : 1,
+				"min" : 0,
+				"order" : 107,
+				"precision" : 3,
+				"text" : "Music glow (pulse with what is playing)",
+				"type" : "slider",
+				"value" : 0.75
+			},
+			"bhorbitspeed" : 
+			{
+				"editable" : true,
+				"index" : 4,
+				"max" : 1,
+				"min" : 0,
+				"order" : 104,
+				"precision" : 3,
+				"text" : "Camera orbit (0 = −12°/s, 0.5 = still, 1 = +12°/s)",
+				"type" : "slider",
+				"value" : 0.541667
+			},
+			"bhparallax" : 
+			{
+				"index" : 5,
+				"order" : 105,
+				"text" : "Mouse parallax",
+				"type" : "bool",
+				"value" : false
+			},
+			"bhpulse" : 
+			{
+				"editable" : true,
+				"index" : 6,
+				"max" : 1,
+				"min" : 0,
+				"order" : 106,
+				"precision" : 3,
+				"text" : "Pulse to music",
+				"type" : "slider",
+				"value" : 0.3
+			},
+			"bhquality" : 
+			{
+				"index" : 8,
+				"options" : 
+				[
+					{
+						"label" : "Low (1× pixels)",
+						"value" : "low"
+					},
+					{
+						"label" : "Balanced (up to 1.5×)",
+						"value" : "balanced"
+					},
+					{
+						"label" : "High (up to 2×)",
+						"value" : "high"
+					}
+				],
+				"order" : 108,
+				"text" : "Quality",
+				"type" : "combo",
+				"value" : "high"
+			},
+			"bhsize" : 
+			{
+				"editable" : true,
+				"index" : 1,
+				"max" : 1,
+				"min" : 0,
+				"order" : 101,
+				"precision" : 3,
+				"text" : "Size (0 = 0.4×, 1 = 2×)",
+				"type" : "slider",
+				"value" : 0.30625
+			},
+			"bhstyle" : 
+			{
+				"index" : 0,
+				"options" : 
+				[
+					{
+						"label" : "Gargantua",
+						"value" : "gargantua"
+					},
+					{
+						"label" : "Pantagruel",
+						"value" : "pantagruel"
+					},
+					{
+						"label" : "Grandgousier",
+						"value" : "grandgousier"
+					}
+				],
+				"order" : 100,
+				"text" : "Look",
+				"type" : "combo",
+				"value" : "gargantua"
+			},
+			"cosmichymn" : 
+			{
+				"index" : 10,
+				"order" : 110,
+				"text" : "Cosmic hymn (the black hole's own sound)",
+				"type" : "bool",
+				"value" : true
+			},
+			"hymnchimes" : 
+			{
+				"editable" : true,
+				"index" : 11,
+				"max" : 1,
+				"min" : 0,
+				"order" : 111,
+				"precision" : 3,
+				"text" : "Hymn chimes (how often a bell rings)",
+				"type" : "slider",
+				"value" : 0.5
+			},
+			"soundvolume" : 
+			{
+				"editable" : true,
+				"index" : 12,
+				"max" : 1,
+				"min" : 0,
+				"order" : 112,
+				"precision" : 3,
+				"text" : "Sound volume",
+				"type" : "slider",
+				"value" : 0.8
+			},
+			"schemecolor" : 
+			{
+				"order" : 0,
+				"text" : "ui_browse_properties_scheme_color",
+				"type" : "color",
+				"value" : "0.1411764705882353 0.11764705882352941 0.10980392156862745"
+			},
+			"viewingangle" : 
+			{
+				"editable" : true,
+				"index" : 9,
+				"max" : 1,
+				"min" : 0,
+				"order" : 109,
+				"precision" : 3,
+				"text" : "Viewing angle (0 = 0°, straight down; 1 = 90°, along the disk)",
+				"type" : "slider",
+				"value" : 0.911111
+			}
+		},
+		"supportsaudioprocessing" : true
+	},
+	"tags" : [ "Abstract" ],
+	"title" : "Black Hole — Gargantua, Pantagruel, Grandgousier",
+	"type" : "Web",
+	"version" : 1,
+	"visibility" : "private"
+}
