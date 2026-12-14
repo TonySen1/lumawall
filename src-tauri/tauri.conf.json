@@ -35,6 +35,9 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "license": "GPL-3.0-only",
+    "licenseFile": "../LICENSE",
+    "resources": { "../LICENSE": "LICENSE" },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -44,7 +47,6 @@
     "category": "Utility",
     "shortDescription": "动态壁纸引擎",
     "longDescription": "LumaWall：支持视频、网页与场景动画的 Windows 动态壁纸引擎，壁纸嵌在桌面图标之后。",
-    "resources": [],
     "windows": {
       "nsis": {
         "installMode": "currentUser",

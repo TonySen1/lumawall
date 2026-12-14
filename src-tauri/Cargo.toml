@@ -1,6 +1,7 @@
 [package]
 name = "lumawall"
 version = "1.0.0"
+license = "GPL-3.0-only"
 description = "LumaWall 动态壁纸引擎"
 authors = ["LumaWall"]
 edition = "2021"

@@ -2,6 +2,7 @@
   "name": "lumawall",
   "private": true,
   "version": "1.0.0",
+  "license": "GPL-3.0-only",
   "type": "module",
   "description": "LumaWall - 动态壁纸引擎（视频 / 网页 / 场景动画）",
   "scripts": {

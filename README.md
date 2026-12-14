@@ -4,6 +4,8 @@ Windows 动态壁纸应用，内置 8 款可调节的动画场景。你也可以
 
 ![LumaWall 中文壁纸库与八款内置场景](docs/ui/library-zh.png)
 
+[下载 Windows x64 安装包](https://github.com/TonySen1/lumawall/releases/latest) · [GNU GPL v3.0（仅限第 3 版）](LICENSE)
+
 ## 使用
 
 - 在壁纸库中选择场景，或将视频、图片拖入窗口。添加网页时，点击「添加壁纸」并输入网址。
