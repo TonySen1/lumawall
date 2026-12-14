@@ -400,7 +400,7 @@
 [data-app="ui"] [role=switch]:active span { scale: 1.16 .9; }
 [data-app="ui"] [role=switch] span { transition: translate 220ms var(--ease-spring), scale 120ms ease; }
 [data-app="ui"] [role=switch]::after { content: ""; position: absolute; inset: -8px -4px; }
-[data-app="ui"] article:hover { translate: 0 -2px; }
+[data-app="ui"] article:not([data-video-card]):hover { translate: 0 -2px; }
 [data-app="ui"] article:has([data-preview]:active) { scale: .99; }
 [data-app="ui"] nav button[aria-current] > span:first-child {
   animation: lw-marker 240ms var(--ease-spring);

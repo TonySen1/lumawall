@@ -1,7 +1,7 @@
 import { t, locale } from "../lib/i18n";
 import { useContext } from "react";
 import { Interactions } from "./Interactions";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { addScene, addUrl, importMany, pickPaths } from "../lib/api";
 import type { AppState, Kind, Wallpaper } from "../lib/types";
 import { PRESETS } from "../scene";
@@ -87,11 +87,15 @@ export function LibraryView({
   }, [state.monitors, targetMonitor]);
 
   const favorites = useMemo(() => new Set(options.favorites), [options.favorites]);
-  const toggleFavorite = (id: string) => {
-    const next = new Set(favorites);
-    if (next.has(id)) next.delete(id); else next.add(id);
-    change({ favorites: [...next] });
-  };
+  const toggleFavorite = useCallback(
+    (id: string) => {
+      const next = new Set(options.favorites);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      change({ favorites: [...next] });
+    },
+    [options.favorites, change],
+  );
   const counts = useMemo(() => {
     const map: Record<string, number> = { all: state.wallpapers.length, scene: 0, video: 0, web: 0, image: 0 };
     for (const w of state.wallpapers) {
@@ -174,10 +178,13 @@ export function LibraryView({
     }
   };
 
-  const applyWallpaper = (wp: Wallpaper) => {
-    const key = state.monitors.length > 1 && targetMonitor !== "__all__" ? targetMonitor : null;
-    void onApply(wp, key);
-  };
+  const applyWallpaper = useCallback(
+    (wp: Wallpaper) => {
+      const key = state.monitors.length > 1 && targetMonitor !== "__all__" ? targetMonitor : null;
+      void onApply(wp, key);
+    },
+    [state.monitors.length, targetMonitor, onApply],
+  );
 
   return (
     <div className="flex flex-col">
@@ -412,12 +419,12 @@ export function LibraryView({
                   state={state}
                   wallpaper={wp}
                   favorite={favorites.has(wp.id)}
-                  onFavorite={() => toggleFavorite(wp.id)}
+                  onFavorite={toggleFavorite}
                   selected={selectedId === wp.id}
                   applyLabel={applyLabel}
-                  onSelect={() => onSelect(wp.id)}
-                  onDetail={() => onSelect(wp.id)}
-                  onApply={() => applyWallpaper(wp)}
+                  onSelect={onSelect}
+                  onDetail={onSelect}
+                  onApply={applyWallpaper}
                 />
               </div>
             ))}

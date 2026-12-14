@@ -93,7 +93,7 @@ function mockState(): AppState {
     },
     monitors: MOCK_MONITORS,
     data_dir: "%APPDATA%\\com.lumawall.app",
-    version: "1.0.0",
+    version: "1.0.1",
   };
 }
 

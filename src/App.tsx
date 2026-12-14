@@ -166,6 +166,11 @@ export default function App() {
     };
   }, [notify, refresh]);
 
+  const handleSelectWallpaper = useCallback(
+    (id: string) => setSelected((cur) => (cur === id ? null : id)),
+    [],
+  );
+
   const selectedWallpaper: Wallpaper | null =
     state && selected ? (state.wallpapers.find((w) => w.id === selected) ?? null) : null;
 
@@ -334,7 +339,7 @@ export default function App() {
               update={patch => setLibrary(v => ({ ...v, ...patch }))}
               state={state}
               selectedId={selected}
-              onSelect={(id) => setSelected((cur) => (cur === id ? null : id))}
+              onSelect={handleSelectWallpaper}
               onApply={handleApply}
               onNotify={notify}
               onRefresh={refresh}

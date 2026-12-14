@@ -1,10 +1,10 @@
 import { t } from "../lib/i18n";
 import { useContext } from "react";
 import { Interactions } from "./Interactions";
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AppState, Wallpaper } from "../lib/types";
 import { KIND_LABEL } from "../lib/types";
-import { mediaUrl, thumbUrl } from "../lib/api";
+import { thumbUrl } from "../lib/api";
 import { findPreset } from "../scene";
 import { SceneCanvas } from "./SceneCanvas";
 import {
@@ -95,11 +95,22 @@ function HoverVideoPreview({ src }: { src: string }) {
   const [playing, setPlaying] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
 
+  const tryPlay = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    v.muted = true;
+    v.defaultMuted = true;
+    if (v.paused) {
+      void v.play().catch(() => {});
+    }
+  }, []);
+
   useEffect(() => {
+    setPlaying(false);
+    tryPlay();
     const video = videoRef.current;
-    if (!video) return;
-    void video.play().catch(() => {});
     return () => {
+      if (!video) return;
       try {
         video.pause();
         video.removeAttribute("src");
@@ -108,7 +119,7 @@ function HoverVideoPreview({ src }: { src: string }) {
         /* 忽略清理异常 */
       }
     };
-  }, [src]);
+  }, [src, tryPlay]);
 
   return (
     <video
@@ -121,9 +132,14 @@ function HoverVideoPreview({ src }: { src: string }) {
       preload="auto"
       disablePictureInPicture
       disableRemotePlayback
+      onLoadedData={tryPlay}
+      onCanPlay={tryPlay}
       onPlaying={() => setPlaying(true)}
+      onTimeUpdate={(e) => {
+        if (!playing && e.currentTarget.currentTime > 0) setPlaying(true);
+      }}
       className={cx(
-        "pointer-events-none absolute inset-0 h-full w-full object-cover transition-opacity duration-300",
+        "pointer-events-none absolute inset-0 h-full w-full object-cover transition-opacity duration-150",
         playing ? "opacity-100" : "opacity-0",
       )}
     />
@@ -145,11 +161,11 @@ export const WallpaperCard = memo(function WallpaperCard({
   wallpaper: Wallpaper;
   selected: boolean;
   favorite: boolean;
-  onFavorite: () => void;
+  onFavorite: (id: string) => void;
   applyLabel: string;
-  onSelect: () => void;
-  onApply: () => void;
-  onDetail: () => void;
+  onSelect: (id: string) => void;
+  onApply: (wp: Wallpaper) => void;
+  onDetail: (id: string) => void;
 }) {
   const { options, reduced } = useContext(Interactions);
   const preview = options.preview && !reduced;
@@ -159,10 +175,9 @@ export const WallpaperCard = memo(function WallpaperCard({
 
   const canHoverVideo = wallpaper.kind === "video" && !wallpaper.missing;
   const hoverVideoSrc = useMemo(() => {
-    if (!canHoverVideo) return null;
-    const url = mediaUrl(state, wallpaper);
-    return url ? `${url}?preview=1` : null;
-  }, [canHoverVideo, state, wallpaper]);
+    if (!canHoverVideo || !state.media.base) return null;
+    return `${state.media.base}/m/${encodeURIComponent(wallpaper.id)}?preview=1`;
+  }, [canHoverVideo, state.media.base, wallpaper.id]);
 
   useEffect(() => {
     return () => {
@@ -186,6 +201,7 @@ export const WallpaperCard = memo(function WallpaperCard({
 
   return (
     <article
+      data-video-card={canHoverVideo ? "true" : undefined}
       onMouseEnter={() => {
         setHovered(true);
         if (preview && canHoverVideo && hoverVideoSrc) {
@@ -207,7 +223,7 @@ export const WallpaperCard = memo(function WallpaperCard({
         setHoverVideoActive(false);
       }}
       className={cx(
-        "group relative flex flex-col overflow-hidden rounded-[16px] border bg-card transition-all duration-250 ease-[var(--ease-out-soft)]",
+        "group relative flex flex-col overflow-hidden rounded-[16px] border bg-card transition-[border-color,box-shadow,transform] duration-200 ease-[var(--ease-out-soft)]",
         selected
           ? "border-brand-soft/65 shadow-[0_0_0_1px_rgba(var(--brand-soft-rgb),.4),0_18px_42px_-22px_rgba(var(--brand-rgb),.65)]"
           : inUse
@@ -218,14 +234,20 @@ export const WallpaperCard = memo(function WallpaperCard({
       {/* 预览画布区域 */}
       <div className="relative aspect-[16/10] w-full overflow-hidden bg-[#090912]">
         <button
-          onClick={onSelect}
+          onClick={() => onSelect(wallpaper.id)}
           className="block h-full w-full text-left focus-visible:outline-none"
           data-preview
           title={wallpaper.name + t(" · Enter 查看详情 · Ctrl+Enter ") + applyLabel}
           aria-pressed={selected}
           aria-label={t("查看「{0}」详情", wallpaper.name)}
         >
-          <div className="absolute inset-0 transition-transform duration-500 ease-[var(--ease-out-soft)] group-hover:scale-[1.04]">
+          <div
+            className={cx(
+              "absolute inset-0",
+              !(canHoverVideo && preview) &&
+                "transition-transform duration-500 ease-[var(--ease-out-soft)] group-hover:scale-[1.04]",
+            )}
+          >
             <WallpaperPreview
               state={state}
               wallpaper={wallpaper}
@@ -238,12 +260,12 @@ export const WallpaperCard = memo(function WallpaperCard({
 
         {/* 顶部类型与使用中徽标 */}
         <div className="pointer-events-none absolute inset-x-0 top-0 flex items-start justify-between gap-2 bg-[linear-gradient(180deg,rgba(7,7,13,.62),transparent)] p-2.5">
-          <span className="inline-flex items-center gap-1 rounded-full border border-white/16 bg-ink-950/60 px-2 py-[2px] text-[10.5px] font-medium text-white/90 backdrop-blur-md">
+          <span className="inline-flex items-center gap-1 rounded-full border border-white/16 bg-[#090912]/82 px-2 py-[2px] text-[10.5px] font-medium text-white/90">
             <KindIcon kind={wallpaper.kind} size={11} />
             {t(KIND_LABEL[wallpaper.kind])}
           </span>
           {inUse && (
-            <span className="inline-flex items-center gap-1 rounded-full border border-ok/40 bg-ok/20 px-2 py-[2px] text-[10.5px] font-medium text-ok backdrop-blur-md">
+            <span className="inline-flex items-center gap-1 rounded-full border border-ok/40 bg-[#0a231c]/88 px-2 py-[2px] text-[10.5px] font-medium text-ok">
               <IconMonitor size={11} />
               {t("使用中")}{assignedTo.length > 1 ? ` ×${assignedTo.length}` : ""}
             </span>
@@ -260,17 +282,17 @@ export const WallpaperCard = memo(function WallpaperCard({
         {/* 悬停 / 聚焦操作条（位于预览底部，与下方标题区完全分离不重叠） */}
         <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-end gap-1.5 bg-[linear-gradient(0deg,rgba(7,7,13,.88)_0%,rgba(7,7,13,.45)_65%,transparent_100%)] px-2.5 pb-2.5 pt-8 opacity-0 transition-all duration-200 group-hover:[&>button]:pointer-events-auto group-focus-within:[&>button]:pointer-events-auto group-hover:opacity-100 group-focus-within:opacity-100">
           <button
-            onClick={onApply}
+            onClick={() => onApply(wallpaper)}
             disabled={wallpaper.missing}
-            className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-[9px] border border-brand-soft/45 bg-brand/85 px-2.5 text-[12px] font-medium text-white shadow-[0_6px_18px_-6px_rgba(var(--brand-rgb),.75)] backdrop-blur-md transition-all hover:bg-brand disabled:opacity-40"
+            className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-[9px] border border-brand-soft/45 bg-brand/95 px-2.5 text-[12px] font-medium text-white shadow-[0_6px_18px_-6px_rgba(var(--brand-rgb),.75)] transition-all hover:bg-brand disabled:opacity-40"
           >
             <IconPlay size={11} />
             <span className="truncate">{applyLabel}</span>
           </button>
           <button
-            onClick={onDetail}
+            onClick={() => onDetail(wallpaper.id)}
             aria-label={t("配置「{0}」", wallpaper.name)}
-            className="inline-flex h-8 items-center justify-center gap-1 rounded-[9px] border border-white/18 bg-[#090912]/78 px-2.5 text-[12px] text-white/90 backdrop-blur-md transition-colors hover:border-white/30 hover:bg-[#161625]/90"
+            className="inline-flex h-8 items-center justify-center gap-1 rounded-[9px] border border-white/18 bg-[#0e0e1a]/92 px-2.5 text-[12px] text-white/90 transition-colors hover:border-white/30 hover:bg-[#161625]/95"
           >
             <IconSliders size={12} />
             {t("详情")}
@@ -280,7 +302,7 @@ export const WallpaperCard = memo(function WallpaperCard({
 
       {/* 卡片底部信息区 */}
       <button
-        onClick={onSelect}
+        onClick={() => onSelect(wallpaper.id)}
         className="relative flex items-center justify-between gap-2.5 pl-3 pr-11 py-2.5 text-left transition-colors hover:bg-chip focus-visible:outline-none"
       >
         <div className="min-w-0 flex-1">
@@ -302,7 +324,7 @@ export const WallpaperCard = memo(function WallpaperCard({
 
       </button>
       <button
-        onClick={onFavorite}
+        onClick={() => onFavorite(wallpaper.id)}
         aria-label={t("收藏「{0}」", wallpaper.name)}
         aria-pressed={favorite}
         title={favorite ? t("取消收藏 · F") : t("收藏 · F")}

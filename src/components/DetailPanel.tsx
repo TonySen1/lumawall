@@ -3,7 +3,6 @@ import { Interactions } from "./Interactions";
 import { useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   assign,
-  mediaUrl,
   removeWallpaper,
   revealWallpaperSource,
   updateSettings,
@@ -70,10 +69,9 @@ export function DetailPanel({
       ? `${wallpaper.id}:${wallpaper.source}`
       : "";
   const videoSrc = useMemo(() => {
-    if (!videoCacheKey) return null;
-    const url = mediaUrl(state, wallpaper);
-    return url ? `${url}?preview=1` : null;
-  }, [videoCacheKey, state, wallpaper]);
+    if (!videoCacheKey || !state.media.base) return null;
+    return `${state.media.base}/m/${encodeURIComponent(wallpaper.id)}?preview=1&meta=1`;
+  }, [videoCacheKey, state.media.base, wallpaper.id]);
   const [videoRes, setVideoRes] = useState<{ width: number; height: number } | null>(() =>
     videoCacheKey ? (videoResolutionCache.get(videoCacheKey) ?? null) : null,
   );

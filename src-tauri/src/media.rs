@@ -6,7 +6,7 @@
 
 use crate::app::{CachedVideo, Inner};
 use crate::win32;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -15,6 +15,11 @@ use tiny_http::{Header, Method, Response, Server, StatusCode};
 /// 内存视频加载上限：单文件 384 MiB，总缓存 512 MiB
 const MAX_SINGLE_MEM_VIDEO: u64 = 384 * 1024 * 1024;
 const MAX_TOTAL_MEM_VIDEO: u64 = 512 * 1024 * 1024;
+/// 开放式 Range 请求（bytes=start-）单次最大响应长度，避免长流占满 HTTP/1.1 连接池或卡死预览
+const MAX_OPEN_RANGE_PREVIEW: u64 = 2 * 1024 * 1024;
+const MAX_OPEN_RANGE_STREAM: u64 = 4 * 1024 * 1024;
+/// 磁盘流式读取缓冲大小，减少小块系统调用与 SMB/NAS 往返
+const FILE_READ_BUF_BYTES: usize = 256 * 1024;
 
 /// 立即清空内存视频缓存，释放内存
 pub fn clear_video_cache(inner: &Arc<Inner>) {
@@ -49,11 +54,122 @@ impl Read for ArcSliceReader {
     }
 }
 
+fn try_get_cached_video(inner: &Arc<Inner>, id: &str, path: &Path) -> Option<Arc<Vec<u8>>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let stamp = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    inner.video_cache.lock().ok().and_then(|c| {
+        c.get(id)
+            .filter(|v| v.stamp == stamp && v.size == len)
+            .map(|v| v.bytes.clone())
+    })
+}
+
+fn serve_memory_bytes(
+    bytes: Arc<Vec<u8>>,
+    path: &Path,
+    request: tiny_http::Request,
+    cache_control: &str,
+    max_open_range: Option<u64>,
+) -> std::io::Result<()> {
+    let len = bytes.len() as u64;
+    let ct = content_type(path);
+    let is_head = matches!(request.method(), Method::Head);
+    let range = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Range"))
+        .map(|h| h.value.as_str().to_string());
+
+    let mut headers = cors_headers(cache_control);
+    headers.push(hdr("Content-Type", ct));
+    headers.push(hdr("Accept-Ranges", "bytes"));
+
+    if let Some(range_header) = range {
+        let Some((start, end)) = parse_range(&range_header, len, max_open_range) else {
+            headers.push(hdr("Content-Range", &format!("bytes */{len}")));
+            return request.respond(
+                Response::new(
+                    StatusCode(416),
+                    headers,
+                    Box::new(std::io::empty()),
+                    Some(0),
+                    None,
+                )
+                .with_chunked_threshold(usize::MAX),
+            );
+        };
+        let n = (end - start + 1) as usize;
+        headers.push(hdr("Content-Range", &format!("bytes {start}-{end}/{len}")));
+        if is_head {
+            return request.respond(
+                Response::new(
+                    StatusCode(206),
+                    headers,
+                    Box::new(std::io::empty()),
+                    Some(n),
+                    None,
+                )
+                .with_chunked_threshold(usize::MAX),
+            );
+        }
+        let reader = ArcSliceReader {
+            data: bytes,
+            pos: start as usize,
+            end: (end as usize) + 1,
+        };
+        return request.respond(
+            Response::new(StatusCode(206), headers, Box::new(reader), Some(n), None)
+                .with_chunked_threshold(usize::MAX),
+        );
+    }
+
+    let total = bytes.len();
+    if is_head {
+        return request.respond(
+            Response::new(
+                StatusCode(200),
+                headers,
+                Box::new(std::io::empty()),
+                Some(total),
+                None,
+            )
+            .with_chunked_threshold(usize::MAX),
+        );
+    }
+
+    let reader = ArcSliceReader {
+        data: bytes,
+        pos: 0,
+        end: total,
+    };
+    request.respond(
+        Response::new(
+            StatusCode(200),
+            headers,
+            Box::new(reader),
+            Some(total),
+            None,
+        )
+        .with_chunked_threshold(usize::MAX),
+    )
+}
+
 fn serve_memory_video(
     inner: &Arc<Inner>,
     id: &str,
     path: &Path,
     request: tiny_http::Request,
+    cache_control: &str,
+    max_open_range: Option<u64>,
 ) -> std::io::Result<()> {
     let meta = std::fs::metadata(path)?;
     if !meta.is_file() {
@@ -63,7 +179,7 @@ fn serve_memory_video(
     }
     let len = meta.len();
     if len > MAX_SINGLE_MEM_VIDEO {
-        return serve_file(request, path, "no-cache");
+        return serve_file(request, path, cache_control, max_open_range);
     }
     let stamp = meta
         .modified()
@@ -107,77 +223,7 @@ fn serve_memory_video(
         }
     };
 
-    let ct = content_type(path);
-    let is_head = matches!(request.method(), Method::Head);
-    let range = request
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("Range"))
-        .map(|h| h.value.as_str().to_string());
-
-    let mut headers = cors_headers("no-cache");
-    headers.push(hdr("Content-Type", ct));
-    headers.push(hdr("Accept-Ranges", "bytes"));
-
-    if let Some(range_header) = range {
-        let Some((start, end)) = parse_range(&range_header, len) else {
-            headers.push(hdr("Content-Range", &format!("bytes */{len}")));
-            return request.respond(Response::new(
-                StatusCode(416),
-                headers,
-                Box::new(Cursor::new(Vec::<u8>::new())),
-                Some(0),
-                None,
-            ));
-        };
-        let n = (end - start + 1) as usize;
-        headers.push(hdr("Content-Range", &format!("bytes {start}-{end}/{len}")));
-        if is_head {
-            return request.respond(Response::new(
-                StatusCode(206),
-                headers,
-                Box::new(Cursor::new(Vec::<u8>::new())),
-                Some(0),
-                None,
-            ));
-        }
-        let reader = ArcSliceReader {
-            data: bytes,
-            pos: start as usize,
-            end: (end as usize) + 1,
-        };
-        return request.respond(Response::new(
-            StatusCode(206),
-            headers,
-            Box::new(reader),
-            Some(n),
-            None,
-        ));
-    }
-
-    if is_head {
-        return request.respond(Response::new(
-            StatusCode(200),
-            headers,
-            Box::new(Cursor::new(Vec::<u8>::new())),
-            Some(0),
-            None,
-        ));
-    }
-
-    let total = bytes.len();
-    let reader = ArcSliceReader {
-        data: bytes,
-        pos: 0,
-        end: total,
-    };
-    request.respond(Response::new(
-        StatusCode(200),
-        headers,
-        Box::new(reader),
-        Some(total),
-        None,
-    ))
+    serve_memory_bytes(bytes, path, request, cache_control, max_open_range)
 }
 
 pub const THUMB_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
@@ -447,10 +493,10 @@ fn serve_web_html(
     }
     // 超过 2MB 或非 UTF-8 的 HTML 直接走原文件流
     if meta.len() > 2 * 1024 * 1024 {
-        return serve_file(request, path, "no-cache");
+        return serve_file(request, path, "no-cache", None);
     }
     let Ok(mut html) = std::fs::read_to_string(path) else {
-        return serve_file(request, path, "no-cache");
+        return serve_file(request, path, "no-cache", None);
     };
     let shim = web_audio_shim(muted, volume, paused);
     let lower = html.to_ascii_lowercase();
@@ -475,7 +521,8 @@ fn serve_web_html(
         Box::new(Cursor::new(if is_head { Vec::new() } else { bytes })),
         Some(if is_head { 0 } else { len }),
         None,
-    );
+    )
+    .with_chunked_threshold(usize::MAX);
     request.respond(resp)
 }
 
@@ -483,6 +530,7 @@ fn serve_file(
     request: tiny_http::Request,
     path: &Path,
     cache_control: &str,
+    max_open_range: Option<u64>,
 ) -> std::io::Result<()> {
     let meta = std::fs::metadata(path)?;
     if !meta.is_file() {
@@ -504,15 +552,16 @@ fn serve_file(
     headers.push(hdr("Accept-Ranges", "bytes"));
 
     if let Some(range_header) = range {
-        let Some((start, end)) = parse_range(&range_header, len) else {
+        let Some((start, end)) = parse_range(&range_header, len, max_open_range) else {
             headers.push(hdr("Content-Range", &format!("bytes */{len}")));
             let resp = Response::new(
                 StatusCode(416),
                 headers,
-                Box::new(Cursor::new(Vec::<u8>::new())),
+                Box::new(std::io::empty()),
                 Some(0),
                 None,
-            );
+            )
+            .with_chunked_threshold(usize::MAX);
             return request.respond(resp);
         };
         let n = end - start + 1;
@@ -524,23 +573,26 @@ fn serve_file(
             let resp = Response::new(
                 StatusCode(206),
                 headers,
-                Box::new(Cursor::new(Vec::<u8>::new())),
-                Some(0),
+                Box::new(std::io::empty()),
+                usize::try_from(n).ok(),
                 None,
-            );
+            )
+            .with_chunked_threshold(usize::MAX);
             return request.respond(resp);
         }
         // 流式发送 Range 区间，避免把大视频完整读入内存导致 OOM
         let mut file = std::fs::File::open(path)?;
         file.seek(SeekFrom::Start(start))?;
-        let limited = file.take(n);
+        let buf_cap = (FILE_READ_BUF_BYTES as u64).min(n).max(8 * 1024) as usize;
+        let reader = BufReader::with_capacity(buf_cap, file).take(n);
         let resp = Response::new(
             StatusCode(206),
             headers,
-            Box::new(limited),
+            Box::new(reader),
             usize::try_from(n).ok(),
             None,
-        );
+        )
+        .with_chunked_threshold(usize::MAX);
         return request.respond(resp);
     }
 
@@ -548,25 +600,29 @@ fn serve_file(
         let resp = Response::new(
             StatusCode(200),
             headers,
-            Box::new(Cursor::new(Vec::<u8>::new())),
-            Some(0),
+            Box::new(std::io::empty()),
+            usize::try_from(len).ok(),
             None,
-        );
+        )
+        .with_chunked_threshold(usize::MAX);
         return request.respond(resp);
     }
 
     let file = std::fs::File::open(path)?;
+    let buf_cap = (FILE_READ_BUF_BYTES as u64).min(len).max(8 * 1024) as usize;
+    let reader = BufReader::with_capacity(buf_cap, file);
     let resp = Response::new(
         StatusCode(200),
         headers,
-        Box::new(file),
+        Box::new(reader),
         usize::try_from(len).ok(),
         None,
-    );
+    )
+    .with_chunked_threshold(usize::MAX);
     request.respond(resp)
 }
 
-fn parse_range(value: &str, len: u64) -> Option<(u64, u64)> {
+fn parse_range(value: &str, len: u64, max_open_chunk: Option<u64>) -> Option<(u64, u64)> {
     let v = value.trim();
     let v = v.strip_prefix("bytes=")?;
     // 仅处理首段 range
@@ -589,7 +645,10 @@ fn parse_range(value: &str, len: u64) -> Option<(u64, u64)> {
         return None;
     }
     let end: u64 = if b.is_empty() {
-        len - 1
+        match max_open_chunk {
+            Some(cap) if cap > 0 => start.saturating_add(cap.saturating_sub(1)).min(len - 1),
+            _ => len - 1,
+        }
     } else {
         b.parse::<u64>().ok()?.min(len - 1)
     };
@@ -658,14 +717,33 @@ fn handle(inner: &Arc<Inner>, token: &str, request: tiny_http::Request) {
                 .unwrap_or((None, false));
             match snapshot {
                 Some(w) if w.kind == "video" => {
-                    if use_memory && !is_preview {
-                        let _ = serve_memory_video(inner, &w.id, Path::new(&w.source), request);
+                    let path = Path::new(&w.source);
+                    let open_cap = Some(if is_preview {
+                        MAX_OPEN_RANGE_PREVIEW
                     } else {
-                        let _ = serve_file(request, Path::new(&w.source), "no-cache");
+                        MAX_OPEN_RANGE_STREAM
+                    });
+                    if is_preview {
+                        if let Some(bytes) = try_get_cached_video(inner, &w.id, path) {
+                            let _ = serve_memory_bytes(bytes, path, request, "no-store", open_cap);
+                        } else {
+                            let _ = serve_file(request, path, "no-store", open_cap);
+                        }
+                    } else if use_memory {
+                        let _ = serve_memory_video(
+                            inner,
+                            &w.id,
+                            path,
+                            request,
+                            "no-store",
+                            open_cap,
+                        );
+                    } else {
+                        let _ = serve_file(request, path, "no-store", open_cap);
                     }
                 }
                 Some(w) if w.kind == "image" => {
-                    let _ = serve_file(request, Path::new(&w.source), "no-cache");
+                    let _ = serve_file(request, Path::new(&w.source), "no-cache", None);
                 }
                 _ => text_response(request, 404, "no such media"),
             }
@@ -726,7 +804,7 @@ fn handle(inner: &Arc<Inner>, token: &str, request: tiny_http::Request) {
                         let muted = mute_all || force_mute || !w.audio;
                         let _ = serve_web_html(request, &canon_target, muted, w.volume, paused);
                     } else {
-                        let _ = serve_file(request, &canon_target, "no-cache");
+                        let _ = serve_file(request, &canon_target, "no-cache", None);
                     }
                 }
                 _ => text_response(request, 404, "no such web wallpaper"),
@@ -755,7 +833,7 @@ fn handle(inner: &Arc<Inner>, token: &str, request: tiny_http::Request) {
             });
             match found {
                 Some(path) => {
-                    let _ = serve_file(request, &path, "public, max-age=3600");
+                    let _ = serve_file(request, &path, "public, max-age=3600", None);
                 }
                 None => text_response(request, 404, "no thumb"),
             }
@@ -793,4 +871,119 @@ pub fn start(inner: Arc<Inner>) -> Result<MediaInfo, String> {
         port,
         token,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpStream;
+
+    #[test]
+    fn parse_range_caps_open_ended_without_affecting_closed_or_suffix() {
+        // 开放式 Range 受上限约束
+        assert_eq!(
+            parse_range("bytes=0-", 10 * 1024 * 1024, Some(2 * 1024 * 1024)),
+            Some((0, 2 * 1024 * 1024 - 1))
+        );
+        // 小于上限时完整返回到末尾
+        assert_eq!(
+            parse_range("bytes=0-", 100 * 1024, Some(2 * 1024 * 1024)),
+            Some((0, 100 * 1024 - 1))
+        );
+        // 显式闭区间不被截断
+        assert_eq!(
+            parse_range("bytes=1024-5242879", 10 * 1024 * 1024, Some(2 * 1024 * 1024)),
+            Some((1024, 5_242_879))
+        );
+        // 后缀区间不被截断
+        assert_eq!(
+            parse_range("bytes=-4096", 10 * 1024 * 1024, Some(1024)),
+            Some((10 * 1024 * 1024 - 4096, 10 * 1024 * 1024 - 1))
+        );
+        // 越界返回 None
+        assert_eq!(parse_range("bytes=2000-", 1000, Some(500)), None);
+    }
+
+    #[test]
+    fn serve_file_emits_content_length_without_chunked_and_handles_head() {
+        let mut temp_path = std::env::temp_dir();
+        temp_path.push(format!(
+            "lumawall-media-test-{}-{}.mp4",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let payload = vec![0xABu8; 128 * 1024];
+        std::fs::write(&temp_path, &payload).expect("write temp file");
+
+        let server = Server::http("127.0.0.1:0").expect("bind test server");
+        let port = server.server_addr().to_ip().unwrap().port();
+        let path_for_srv = temp_path.clone();
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let req = server.recv().expect("recv req");
+                serve_file(req, &path_for_srv, "no-store", Some(64 * 1024)).expect("serve_file");
+            }
+        });
+
+        // 1. GET Range: bytes=0- -> 206, Content-Length: 65536, no chunked
+        {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect GET");
+            write!(
+                stream,
+                "GET /test HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).unwrap();
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let headers_str = String::from_utf8_lossy(&raw[..split]);
+            let body = &raw[split + 4..];
+
+            assert!(headers_str.starts_with("HTTP/1.1 206"), "{headers_str}");
+            assert!(
+                headers_str.to_ascii_lowercase().contains("content-length: 65536"),
+                "{headers_str}"
+            );
+            assert!(
+                headers_str.contains("Content-Range: bytes 0-65535/131072"),
+                "{headers_str}"
+            );
+            assert!(headers_str.contains("Cache-Control: no-store"), "{headers_str}");
+            assert!(
+                !headers_str.to_ascii_lowercase().contains("transfer-encoding: chunked"),
+                "{headers_str}"
+            );
+            assert_eq!(body.len(), 65536);
+        }
+
+        // 2. HEAD Range: bytes=0- -> 206, Content-Length: 65536, empty body
+        {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect HEAD");
+            write!(
+                stream,
+                "HEAD /test HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).unwrap();
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let headers_str = String::from_utf8_lossy(&raw[..split]);
+            let body = &raw[split + 4..];
+
+            assert!(headers_str.starts_with("HTTP/1.1 206"), "{headers_str}");
+            assert!(
+                headers_str.to_ascii_lowercase().contains("content-length: 65536"),
+                "{headers_str}"
+            );
+            assert!(body.is_empty(), "HEAD body should be empty, got {}", body.len());
+        }
+
+        handle.join().unwrap();
+        let _ = std::fs::remove_file(&temp_path);
+    }
 }
