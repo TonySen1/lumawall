@@ -22,7 +22,9 @@ export function WallpaperRoot() {
   const [forceMute, setForceMute] = useState(false);
   const [antiAliasing, setAntiAliasing] = useState<AntiAliasingMode>("none");
 
-  // 通过 ref 直接推送指针到场景引擎，彻底消除每 400ms 一次的整棵 React 树重渲染
+  // 指针更新不触发 React 重渲染。
+  const webFrame = useRef<HTMLIFrameElement>(null);
+  const lastPointer = useRef<{ x: number; y: number } | null>(null);
   const sceneInstRef = useRef<SceneInstance | null>(null);
   const capturedIdRef = useRef<string | null>(null);
   const payloadRef = useRef<Payload | null>(null);
@@ -75,7 +77,17 @@ export function WallpaperRoot() {
     });
 
     register<{ x: number; y: number }>("lw:pointer", (pt) => {
+      if (payloadRef.current?.kind === "web") {
+        lastPointer.current = pt;
+        if (webFrame.current) sendPointer(webFrame.current, pt);
+        return;
+      }
       sceneInstRef.current?.setPointer(pt.x, pt.y);
+    });
+    register<{ x: number; y: number }>("lw:click", (pt) => {
+      if (payloadRef.current?.kind === "web" && webFrame.current) {
+        sendPointer(webFrame.current, pt, "lw:click");
+      }
     });
 
     return () => {
@@ -160,6 +172,8 @@ export function WallpaperRoot() {
       <WebWallpaper
         key={payload.web_url}
         url={payload.web_url}
+        frameRef={webFrame}
+        pointer={payload.kind === "web" ? lastPointer : null}
         muted={effectiveMuted}
         volume={payload.volume}
         paused={paused}
@@ -170,19 +184,25 @@ export function WallpaperRoot() {
   return <div className="h-full w-full bg-ink-950" />;
 }
 
+function sendPointer(frame: HTMLIFrameElement, pt: { x: number; y: number }, type: "lw:pointer" | "lw:click" = "lw:pointer") {
+  frame.contentWindow?.postMessage({ type, x: pt.x, y: pt.y }, new URL(frame.src).origin);
+}
+
 function WebWallpaper({
+  frameRef,
+  pointer,
   url,
   muted,
   volume,
   paused,
 }: {
   url: string;
+  frameRef: React.RefObject<HTMLIFrameElement | null>;
+  pointer: React.RefObject<{ x: number; y: number } | null> | null;
   muted: boolean;
   volume: number;
   paused: boolean;
 }) {
-  const frameRef = useRef<HTMLIFrameElement>(null);
-
   const syncAudio = useCallback(() => {
     const win = frameRef.current?.contentWindow;
     if (!win) return;
@@ -191,7 +211,7 @@ function WebWallpaper({
     } catch {
       /* 忽略跨域错误 */
     }
-  }, [muted, volume, paused]);
+  }, [frameRef, muted, volume, paused]);
 
   useEffect(() => {
     syncAudio();
@@ -205,7 +225,10 @@ function WebWallpaper({
       className="h-full w-full border-0 bg-ink-950"
       sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
       allow="autoplay; fullscreen"
-      onLoad={syncAudio}
+      onLoad={(event) => {
+        syncAudio();
+        if (!paused && pointer?.current) sendPointer(event.currentTarget, pointer.current);
+      }}
     />
   );
 }

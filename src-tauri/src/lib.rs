@@ -1048,7 +1048,6 @@ fn spawn_watchdog(app: AppHandle) {
             let mut last_fs_stopped = false;
             let mut last_force_mute = false;
             let mut last_other_audio = false;
-            let mut last_cursor: Option<(i32, i32)> = None;
             let mut cached_monitors: Vec<MonitorInfo> = Vec::new();
 
             loop {
@@ -1181,10 +1180,6 @@ fn spawn_watchdog(app: AppHandle) {
                         desktop::request_sync(&app);
                     }
                     desktop::broadcast_runtime(&app, &inner, &desktop);
-                }
-
-                if !paused && !fullscreen_stopped && tick % 2 == 0 {
-                    desktop::emit_pointer(&app, &desktop, &mut last_cursor);
                 }
 
                 if tick % 10 == 0 && desktop::needs_resync(&cached_monitors, &inner, &desktop) {
@@ -1425,6 +1420,7 @@ pub fn run() {
                 });
             }
 
+            desktop::spawn_pointer_loop(handle.clone())?;
             spawn_watchdog(handle);
             Ok(())
         })

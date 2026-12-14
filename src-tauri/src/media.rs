@@ -463,7 +463,31 @@ if(typeof MutationObserver==="function"){{
 }}
 window.addEventListener("message",function(e){{
   var d=e&&e.data;
-  if(!d||d.type!=="lw:audio")return;
+  if(e.source!==window.parent||!d)return;
+  if(d.type==="lw:pointer"||d.type==="lw:click"){{
+    if(st.paused||!Number.isFinite(d.x)||!Number.isFinite(d.y)||!innerWidth||!innerHeight)return;
+    var x=Math.max(0,Math.min(innerWidth-1,Math.floor(d.x*innerWidth)));
+    var y=Math.max(0,Math.min(innerHeight-1,Math.floor(d.y*innerHeight)));
+    var target=document.elementFromPoint(x,y)||document;
+    var init={{bubbles:true,cancelable:true,composed:true,view:window,clientX:x,clientY:y,
+      pointerId:1,pointerType:"mouse",isPrimary:true}};
+    if(d.type==="lw:click"){{
+      if(target===document||target.closest(":disabled"))return;
+      init.detail=1;
+      init.buttons=1;
+      if(window.PointerEvent)target.dispatchEvent(new PointerEvent("pointerdown",init));
+      target.dispatchEvent(new MouseEvent("mousedown",init));
+      init.buttons=0;
+      if(window.PointerEvent)target.dispatchEvent(new PointerEvent("pointerup",init));
+      target.dispatchEvent(new MouseEvent("mouseup",init));
+      if(target.isConnected)target.dispatchEvent(new MouseEvent("click",init));
+      return;
+    }}
+    if(window.PointerEvent)target.dispatchEvent(new PointerEvent("pointermove",init));
+    target.dispatchEvent(new MouseEvent("mousemove",init));
+    return;
+  }}
+  if(d.type!=="lw:audio")return;
   if(typeof d.muted==="boolean")st.muted=d.muted;
   if(typeof d.volume==="number"&&Number.isFinite(d.volume))st.volume=Math.max(0,Math.min(1,d.volume));
   if(typeof d.paused==="boolean")st.paused=d.paused;

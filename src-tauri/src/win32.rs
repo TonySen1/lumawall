@@ -143,6 +143,8 @@ extern "system" {
     pub fn GetWindowLongPtrW(hWnd: Hwnd, nIndex: i32) -> isize;
     pub fn SetWindowLongPtrW(hWnd: Hwnd, nIndex: i32, dwNewLong: isize) -> isize;
     pub fn GetCursorPos(lpPoint: *mut Point) -> i32;
+    fn WindowFromPoint(point: Point) -> Hwnd;
+    fn GetAsyncKeyState(key: i32) -> i16;
     pub fn SendMessageTimeoutW(
         hWnd: Hwnd,
         Msg: u32,
@@ -1291,6 +1293,52 @@ pub fn on_battery() -> bool {
             return false;
         }
         st.ACLineStatus == 0
+    }
+}
+
+pub fn left_down() -> bool {
+    unsafe { GetAsyncKeyState(1) < 0 }
+}
+
+// WindowFromPoint 排除普通窗口，UI Automation 区分桌面空白和列表中的图标。
+// 只在按键边沿查询，跨进程查询期间不持有桌面窗口锁。
+pub fn desktop_background((x, y): (i32, i32)) -> bool {
+    use windows::Win32::{
+        Foundation::POINT,
+        System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
+        UI::Accessibility::{
+            CUIAutomation, IUIAutomation, UIA_ListControlTypeId, UIA_PaneControlTypeId,
+        },
+    };
+    unsafe {
+        let hit = WindowFromPoint(Point { x, y });
+        if hit == 0 {
+            return false;
+        }
+        let view = cached_desktop_def_view();
+        if view == 0 {
+            return false;
+        }
+        if hit == view || hit == GetParent(view) {
+            return true;
+        }
+        if GetParent(hit) != view || class_name(hit) != "SysListView32" {
+            return false;
+        }
+        let Ok(ui): windows::core::Result<IUIAutomation> =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let Ok(element) = ui.ElementFromPoint(POINT { x, y }) else {
+            return false;
+        };
+        element
+            .CurrentNativeWindowHandle()
+            .is_ok_and(|h| h.0 as isize == hit)
+            && element
+                .CurrentControlType()
+                .is_ok_and(|t| t == UIA_ListControlTypeId || t == UIA_PaneControlTypeId)
     }
 }
 
