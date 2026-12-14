@@ -4,7 +4,7 @@ Windows 动态壁纸应用，内置 8 款可调节的动画场景。你也可以
 
 ![LumaWall 中文壁纸库与八款内置场景](docs/ui/library-zh.png)
 
-[下载 Windows x64 安装包](https://github.com/TonySen1/lumawall/releases/latest) · [GNU GPL v3.0（仅限第 3 版）](LICENSE)
+[下载 Windows x64 安装包](https://github.com/TonySen1/lumawall/releases/latest)
 
 ## 使用
 
@@ -24,3 +24,5 @@ npm run tauri:dev
 ```
 
 运行 `npm run tauri:build` 生成安装包。
+
+开源协议 · [GNU GPL v3.0（仅限第 3 版）](LICENSE)
