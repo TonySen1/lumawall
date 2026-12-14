@@ -1365,9 +1365,13 @@ pub fn run() {
             std::fs::create_dir_all(&thumbs_dir).ok();
 
             let mut store = store::Store::load(&data_dir);
-            if store.data.wallpapers.is_empty() {
+            let empty = store.data.wallpapers.is_empty();
+            if empty {
                 store::seed(&mut store);
-                let _ = store.save();
+            }
+            let resources = app.path().resource_dir()?;
+            if store::seed_video(&mut store.data, &resources) || empty {
+                store.save()?;
             }
             let store_path = store.path.clone();
 

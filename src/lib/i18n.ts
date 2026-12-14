@@ -78,6 +78,7 @@ export function displayWallpaper(w: Wallpaper): Wallpaper {
   if (w.kind !== "scene") {
     return {
       ...w,
+      name: w.id === "builtin-mountains" && w.name === "高山与云" ? t("高山与云") : w.name,
       tags: w.tags.map(tag => ["视频", "网页", "图片", "在线"].includes(tag) ? t(tag) : tag),
       description: w.description === "来自 Wallpaper Engine 工程" ? t(w.description) : w.description,
     };

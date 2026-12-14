@@ -256,6 +256,36 @@ impl Store {
     }
 }
 
+// Library v2 adds the bundled video once. Respect removal and custom names on later starts.
+pub fn seed_video(data: &mut StoreData, resources: &std::path::Path) -> bool {
+    const ID: &str = "builtin-mountains";
+    let path = resources.join("wallpapers").join("mountains-and-clouds.mp4");
+    if !path.is_file() {
+        return false;
+    }
+    let source = path.to_string_lossy();
+    let migrate = data.version < 2;
+    if let Some(w) = data.get_mut(ID) {
+        if w.source == source && !migrate {
+            return false;
+        }
+        w.source = source.into_owned();
+        w.missing = false;
+    } else if migrate {
+        let Ok(imported) = crate::we::import(&source) else {
+            return false;
+        };
+        let mut w = imported.wallpaper;
+        w.id = ID.into();
+        w.name = "高山与云".into();
+        data.wallpapers.push(w);
+    } else {
+        return false;
+    }
+    data.version = data.version.max(2);
+    true
+}
+
 /// 首次运行时内置的场景壁纸
 pub const SEED_SCENES: &[(&str, &str, &str)] = &[
     ("aurora", "极光穹顶", "#8b5cf6"),
@@ -294,5 +324,43 @@ pub fn seed(store: &mut Store) {
             has_preview: false,
             missing: false,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_video_survives_upgrade_and_respects_removal() {
+        let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut store = Store {
+            path: PathBuf::new(),
+            data: StoreData::default(),
+        };
+        seed(&mut store);
+        let data = &mut store.data;
+        data.assignments.insert("display".into(), "scene-rain".into());
+        assert!(!seed_video(data, &resources.join("missing")));
+        assert!(seed_video(data, resources));
+        assert_eq!(data.wallpapers.len(), SEED_SCENES.len() + 1);
+        assert_eq!(data.assignments["display"], "scene-rain");
+        assert!(!seed_video(data, resources));
+
+        let w = data.get_mut("builtin-mountains").unwrap();
+        assert_eq!(w.kind, "video");
+        assert!(!w.audio);
+        w.name = "Custom".into();
+        w.source = "old-location.mp4".into();
+        w.missing = true;
+        assert!(seed_video(data, resources));
+        let w = data.get("builtin-mountains").unwrap();
+        assert_eq!(w.name, "Custom");
+        assert!(!w.missing);
+        assert!(std::path::Path::new(&w.source).is_file());
+
+        data.wallpapers.retain(|w| w.id != "builtin-mountains");
+        assert!(!seed_video(data, resources));
+        assert!(data.get("builtin-mountains").is_none());
     }
 }
