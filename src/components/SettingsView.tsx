@@ -38,10 +38,11 @@ import {
   IconPower,
   IconRefresh,
   IconRestore,
+  IconSearch,
   IconShield,
   IconX,
 } from "./icons";
-import { Badge, Button, Segmented, Slider, Toggle } from "./ui";
+import { Badge, Button, Segmented, Slider, Toggle, cx } from "./ui";
 
 function Row({
   title,
@@ -258,33 +259,111 @@ export function SettingsView({
   };
 
   return (
-    <div className="mx-auto flex max-w-[780px] flex-col gap-4 px-6 pb-12 pt-5">
-      <div className="sticky top-0 z-10 -mx-6 -mt-5 flex items-center justify-between gap-3 border-b border-line bg-sticky px-6 py-4 backdrop-blur-xl">
-        <div className="flex items-center gap-3">
-          <h1 className="text-xl font-semibold text-text">{t("设置")}</h1>
-          <span role="status" className={status === "保存失败" ? "text-xs text-danger" : "text-xs text-muted"}>
-            {saving ? t("保存中…") : t(status)}
-          </span>
-          {undo && <button className="anim-fade-in inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-brand-soft hover:bg-chip disabled:opacity-50"
-            disabled={saving > 0} onClick={undo} title={t("撤销上一次设置更改")}><IconRestore size={12} />{t("撤销")}</button>}
+    <div className="flex flex-col">
+      <header className="sticky top-0 z-10 border-b border-line bg-sticky backdrop-blur-xl">
+        <div className="mx-auto flex w-full max-w-[780px] flex-wrap items-center justify-between gap-x-4 gap-y-2.5 px-6 pb-3.5 pt-4">
+          <div className="min-w-0">
+            <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.01em] text-text">
+              {t("设置")}
+            </h1>
+            <div className="mt-0.5 flex min-h-[22px] items-center gap-2">
+              <span
+                role="status"
+                className={cx(
+                  "inline-flex items-center gap-1.5 text-[12px] transition-colors duration-200",
+                  saving > 0
+                    ? "text-muted"
+                    : status === "保存失败"
+                      ? "text-danger"
+                      : status === "已保存"
+                        ? "text-ok"
+                        : "text-faint",
+                )}
+              >
+                {saving > 0 ? (
+                  <span
+                    aria-hidden="true"
+                    className="inline-block h-2.5 w-2.5 animate-spin rounded-full border-[1.5px] border-current/25 border-t-current"
+                  />
+                ) : status === "已保存" ? (
+                  <IconCheck size={12} />
+                ) : (
+                  <span
+                    aria-hidden="true"
+                    className={cx(
+                      "h-1.5 w-1.5 rounded-full",
+                      status === "保存失败"
+                        ? "bg-danger"
+                        : status === "已撤销"
+                          ? "bg-muted"
+                          : "bg-ok/70",
+                    )}
+                  />
+                )}
+                {saving > 0 ? t("保存中…") : t(status)}
+              </span>
+              {undo && (
+                <button
+                  type="button"
+                  className="anim-fade-in inline-flex items-center gap-1 rounded-md border border-brand-soft/25 bg-brand/10 px-1.5 py-[1px] text-[11px] font-medium text-brand-soft transition-colors hover:border-brand-soft/45 hover:bg-brand/18 disabled:opacity-50"
+                  disabled={saving > 0}
+                  onClick={undo}
+                  title={t("撤销上一次设置更改")}
+                >
+                  <IconRestore size={11} />
+                  {t("撤销")}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="group relative w-[240px] max-w-full shrink-0">
+            <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-faint transition-colors duration-200 group-focus-within:text-brand-soft">
+              <IconSearch size={14} />
+            </span>
+            <input
+              ref={search}
+              data-search
+              value={query}
+              aria-label={t("搜索设置")}
+              placeholder={t("搜索设置…")}
+              onChange={e => { setQuery(e.target.value); e.currentTarget.closest("main")!.scrollTop = 0; }}
+              onKeyDown={e => {
+                if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+                  if (query) setQuery(""); else e.currentTarget.blur();
+                }
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  e.currentTarget.closest("main")?.querySelector<HTMLElement>("section :is(button:not(:disabled):not([tabindex='-1']),input,select)")?.focus();
+                }
+              }}
+              className={cx(
+                "h-9 w-full rounded-[10px] border border-line bg-field pl-9 text-[12.5px] text-text placeholder:text-faint transition-all duration-200 hover:border-line-strong focus:border-brand-soft/75 focus:outline-none focus:ring-2 focus:ring-brand/28",
+                query ? "pr-8" : "pr-16",
+              )}
+            />
+            {query ? (
+              <button
+                type="button"
+                aria-label={t("清除搜索")}
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded-full p-1 text-faint transition-colors hover:bg-chip-hover hover:text-text"
+                onClick={() => { setQuery(""); search.current?.focus(); }}
+              >
+                <IconX size={13} />
+              </button>
+            ) : (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded-[6px] border border-line bg-chip px-1.5 py-[1px] font-mono text-[10.5px] leading-[16px] text-faint transition-opacity duration-150 group-focus-within:opacity-45"
+              >
+                Ctrl+,
+              </span>
+            )}
+          </div>
         </div>
-        <div className="relative">
-          <input ref={search} data-search value={query} aria-label={t("搜索设置")} placeholder={t("搜索设置…  Ctrl + ,")}
-            onChange={e => { setQuery(e.target.value); e.currentTarget.closest("main")!.scrollTop = 0; }}
-            onKeyDown={e => {
-              if (e.key === "Escape" && !e.nativeEvent.isComposing) {
-                if (query) setQuery(""); else e.currentTarget.blur();
-              }
-              if (e.key === "ArrowDown") {
-                e.preventDefault();
-                e.currentTarget.closest("main")?.querySelector<HTMLElement>("section :is(button:not(:disabled):not([tabindex='-1']),input,select)")?.focus();
-              }
-            }}
-            className="h-9 w-56 rounded-[10px] border border-line-strong bg-field pl-3 pr-9 text-[13px] text-text placeholder:text-faint" />
-          {query && <button aria-label={t("清除搜索")} className="absolute right-1 top-1 rounded-lg p-1.5 text-muted hover:bg-chip-hover"
-            onClick={() => { setQuery(""); search.current?.focus(); }}><IconX size={16} /></button>}
-        </div>
-      </div>
+      </header>
+
+      <div className="mx-auto flex w-full max-w-[780px] flex-col gap-4 px-6 pb-12 pt-5">
       <MatchingSections query={query} reset={() => { setQuery(""); search.current?.focus(); }}>
       <Section title={t("外观与主题")} icon={<IconPalette size={14} />}>
         <Row title={t("界面语言")} desc={t("更改控制面板与托盘菜单的语言，立即生效")}>
@@ -754,6 +833,7 @@ export function SettingsView({
       <p className="px-1 text-[11.5px] leading-relaxed text-faint/85">
         {t("说明：场景动画由内置 WebGL / Canvas 引擎驱动，不解析 Wallpaper Engine 的 .pkg 场景包；视频与网页类 WE 工程可直接拖入导入。")}
       </p>
+      </div>
     </div>
   );
 }

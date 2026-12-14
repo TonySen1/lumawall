@@ -388,6 +388,7 @@
   outline: 2px solid var(--color-brand-soft);
   outline-offset: 2px;
 }
+[data-app="ui"] input[data-search]:focus-visible { outline: none; }
 [data-app="ui"] article button:focus-visible { outline-offset: -3px; }
 [data-app="ui"] article [data-preview]:focus-visible { outline: none; }
 [data-app="ui"] article:has(:focus-visible) { box-shadow: 0 0 0 2px var(--color-brand-soft); }
