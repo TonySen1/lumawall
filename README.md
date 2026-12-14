@@ -25,4 +25,5 @@ npm run tauri:dev
 
 运行 `npm run tauri:build` 生成安装包。
 
-开源协议 · [GNU GPL v3.0（仅限第 3 版）](LICENSE)
+## 开源协议
+[GNU GPL v3.0（仅限第 3 版）](LICENSE)
