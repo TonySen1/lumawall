@@ -1,0 +1,759 @@
+import { t, languages, locale, preference, setLanguage, type Language, errorText } from "../lib/i18n";
+import { Children, isValidElement, useContext } from "react";
+import { Interactions } from "./Interactions";
+import { useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import githubIcon from "../assets/github.png";
+import {
+  checkUpdate,
+  DEFAULT_REPO_URL,
+  openExternalUrl,
+  previewDesktopIconOpacity,
+  quitApp,
+  revealDataDir,
+  updateSettings,
+} from "../lib/api";
+import type { ThemeInfo } from "../lib/theme";
+import type {
+  AntiAliasingMode,
+  AppState,
+  AudioReaction,
+  FullscreenAction,
+  Settings,
+  ThemeMode,
+  UpdateCheckResult,
+  VideoLoadMode,
+} from "../lib/types";
+import type { ToastTone } from "./Toasts";
+import {
+  IconBolt,
+  IconCheck,
+  IconChevron,
+  IconCpu,
+  IconExternal,
+  IconFolder,
+  IconGlobe,
+  IconMonitor,
+  IconPalette,
+  IconPower,
+  IconRefresh,
+  IconRestore,
+  IconShield,
+  IconX,
+} from "./icons";
+import { Badge, Button, Segmented, Slider, Toggle } from "./ui";
+
+function Row({
+  title,
+  desc,
+  children,
+}: {
+  title: string;
+  desc?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="lw-row flex items-center justify-between gap-6 py-3.5"
+      onClick={e => {
+        if (!(e.target as HTMLElement).closest("button,input,select,a")) {
+          e.currentTarget.querySelector<HTMLButtonElement>('[role="switch"]')?.click();
+        }
+      }}>
+      <div className="min-w-0">
+        <p className="text-[13px] font-medium text-text">{title}</p>
+        {desc && <p className="mt-0.5 text-[11.5px] leading-relaxed text-faint">{desc}</p>}
+      </div>
+      <div className="shrink-0">{children}</div>
+    </div>
+  );
+}
+
+function Section({
+  title,
+  icon,
+  children,
+}: {
+  title: string;
+  icon?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <section className="surface-card rounded-[16px] px-4 [&>*+*]:border-t [&>*+*]:border-line">
+      <div className="flex items-center gap-2.5 py-3">
+        <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-brand/16 text-brand-soft">
+          {icon}
+        </span>
+        <h2 className="text-[12.5px] font-semibold tracking-wide text-text/90">{title}</h2>
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function MatchingSections({ children, query, reset }: { children: ReactNode; query: string; reset: () => void }) {
+  const terms = query.trim().toLowerCase().split(/\s+/);
+  if (!query.trim()) return children;
+  const results = Children.map(children, section => {
+    if (!isValidElement<Parameters<typeof Section>[0]>(section)) return null;
+    const { title, icon, children: rows } = section.props;
+    const visible = Children.toArray(rows).filter(row => {
+      if (!isValidElement<{title?: string; desc?: string}>(row)) return false;
+      const extra = title === t("数据与关于") ? t("版本 更新 github") : title === t("外观与主题") ? t("主色调") : t("错误");
+      const languageNames = row.props.title === t("界面语言") ? Object.values(languages).join(" ") + " language 语言 語言 言語" : "";
+      const text = [title, languageNames, row.type === Row ? row.props.title : extra, row.props.desc].join(" ").toLowerCase();
+      return terms.every(term => text.includes(term));
+    });
+    return visible.length ? <Section title={title} icon={icon}>{visible}</Section> : null;
+  });
+  return results?.length ? results : (
+    <div className="surface-card rounded-2xl p-8 text-center text-sm text-muted">
+      {t("没有匹配的设置")} <Button variant="ghost" onClick={reset}>{t("清除搜索")}</Button>
+    </div>
+  );
+}
+
+export function SettingsView({
+  state,
+  themeInfo,
+  onRefresh,
+  onNotify,
+  onRestore,
+  onReapply,
+}: {
+  state: AppState;
+  themeInfo: ThemeInfo;
+  onRefresh: () => Promise<void>;
+  onNotify: (text: string, tone?: ToastTone) => void;
+  onRestore: () => void;
+  onReapply: () => void;
+}) {
+  const s = state.settings;
+  const [query, setQuery] = useState("");
+  const search = useRef<HTMLInputElement>(null);
+  const { options, reduced, change: changeLocal } = useContext(Interactions);
+  const [undo, setUndo] = useState<(() => void) | null>(null);
+  const change = (fields: Partial<typeof options>) => {
+    const previous = Object.fromEntries(Object.keys(fields).map(k => [k, options[k as keyof typeof options]]));
+    changeLocal(fields);
+    setStatus("已保存");
+    setUndo(() => () => {
+      changeLocal(previous);
+      setUndo(null);
+      setStatus("已撤销");
+    });
+  };
+  const [saving, setSaving] = useState(0);
+  const [status, setStatus] = useState("更改自动保存");
+  const queue = useRef(Promise.resolve());
+  const [iconOpacity, setIconOpacity] = useState<number>(s.desktop_icon_opacity ?? 100);
+  const draggingOpacityRef = useRef(false);
+  const targetOpacityRef = useRef<number>(s.desktop_icon_opacity ?? 100);
+  const displayOpacityRef = useRef<number>(s.desktop_icon_opacity ?? 100);
+  const pendingCommitRef = useRef<number | null>(null);
+  const rafRef = useRef<number>(0);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!draggingOpacityRef.current && pendingCommitRef.current === null) {
+      const next = s.desktop_icon_opacity ?? 100;
+      setIconOpacity(next);
+      targetOpacityRef.current = next;
+      displayOpacityRef.current = next;
+    }
+  }, [s.desktop_icon_opacity]);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      if (pendingCommitRef.current !== null) {
+        const finalVal = pendingCommitRef.current;
+        pendingCommitRef.current = null;
+        void updateSettings({ desktop_icon_opacity: finalVal }).catch(() => {});
+      }
+    };
+  }, []);
+
+  const patch = (p: Partial<Settings>, restoring = false) => {
+    const previous = Object.fromEntries(Object.keys(p).map(k => [k, s[k as keyof Settings]]));
+    setSaving(n => n + 1);
+    queue.current = queue.current.then(async () => {
+      try {
+        await updateSettings(p);
+        await onRefresh();
+        setUndo(restoring ? null : () => () => { void patch(previous, true); });
+        setStatus(restoring ? "已撤销" : "已保存");
+      } catch (err) {
+        setStatus("保存失败");
+        onNotify(String(err), "err");
+      } finally {
+        setSaving(n => n - 1);
+      }
+    });
+    return queue.current;
+  };
+
+  // 以显示器原生刷新率平滑插值推送 0..255 DWM 透明度（拖拽紧跟、点击滑轨顺滑过渡，动画落定再落盘）
+  const startSmoothOpacityLoop = () => {
+    if (rafRef.current) return;
+    const stepFrame = () => {
+      const target = targetOpacityRef.current;
+      const cur = displayOpacityRef.current;
+      const diff = target - cur;
+      if (Math.abs(diff) <= 0.15) {
+        displayOpacityRef.current = target;
+        void previewDesktopIconOpacity(target);
+        rafRef.current = 0;
+        if (pendingCommitRef.current !== null) {
+          const toSave = pendingCommitRef.current;
+          pendingCommitRef.current = null;
+          void patch({ desktop_icon_opacity: toSave });
+        }
+        return;
+      }
+      const next = reduced ? target : cur + diff * 0.34;
+      displayOpacityRef.current = next;
+      void previewDesktopIconOpacity(next);
+      rafRef.current = requestAnimationFrame(stepFrame);
+    };
+    rafRef.current = requestAnimationFrame(stepFrame);
+  };
+
+  const handleOpacityChange = (val: number) => {
+    const clamped = Math.min(100, Math.max(0, val));
+    pendingCommitRef.current = null;
+    draggingOpacityRef.current = true;
+    setIconOpacity(clamped);
+    targetOpacityRef.current = clamped;
+    startSmoothOpacityLoop();
+  };
+
+  const handleOpacityCommit = (val: number) => {
+    draggingOpacityRef.current = false;
+    const rounded = Math.round(Math.min(100, Math.max(0, val)));
+    setIconOpacity(rounded);
+    targetOpacityRef.current = rounded;
+    pendingCommitRef.current = rounded;
+    startSmoothOpacityLoop();
+  };
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const res = await checkUpdate(DEFAULT_REPO_URL);
+      setUpdateResult(res);
+      if (res.has_update) {
+        onNotify(t("发现新版本 v{0}", res.latest_version), "info");
+      } else {
+        onNotify(t("当前已是最新版本 v{0}", res.current_version), "ok");
+      }
+    } catch (err) {
+      setUpdateResult(null);
+      setUpdateError(errorText(err));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  return (
+    <div className="mx-auto flex max-w-[780px] flex-col gap-4 px-6 pb-12 pt-5">
+      <div className="sticky top-0 z-10 -mx-6 -mt-5 flex items-center justify-between gap-3 border-b border-line bg-sticky px-6 py-4 backdrop-blur-xl">
+        <div className="flex items-center gap-3">
+          <h1 className="text-xl font-semibold text-text">{t("设置")}</h1>
+          <span role="status" className={status === "保存失败" ? "text-xs text-danger" : "text-xs text-muted"}>
+            {saving ? t("保存中…") : t(status)}
+          </span>
+          {undo && <button className="anim-fade-in inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-brand-soft hover:bg-chip disabled:opacity-50"
+            disabled={saving > 0} onClick={undo} title={t("撤销上一次设置更改")}><IconRestore size={12} />{t("撤销")}</button>}
+        </div>
+        <div className="relative">
+          <input ref={search} data-search value={query} aria-label={t("搜索设置")} placeholder={t("搜索设置…  Ctrl + ,")}
+            onChange={e => { setQuery(e.target.value); e.currentTarget.closest("main")!.scrollTop = 0; }}
+            onKeyDown={e => {
+              if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+                if (query) setQuery(""); else e.currentTarget.blur();
+              }
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                e.currentTarget.closest("main")?.querySelector<HTMLElement>("section :is(button:not(:disabled):not([tabindex='-1']),input,select)")?.focus();
+              }
+            }}
+            className="h-9 w-56 rounded-[10px] border border-line-strong bg-field pl-3 pr-9 text-[13px] text-text placeholder:text-faint" />
+          {query && <button aria-label={t("清除搜索")} className="absolute right-1 top-1 rounded-lg p-1.5 text-muted hover:bg-chip-hover"
+            onClick={() => { setQuery(""); search.current?.focus(); }}><IconX size={16} /></button>}
+        </div>
+      </div>
+      <MatchingSections query={query} reset={() => { setQuery(""); search.current?.focus(); }}>
+      <Section title={t("外观与主题")} icon={<IconPalette size={14} />}>
+        <Row title={t("界面语言")} desc={t("更改控制面板与托盘菜单的语言，立即生效")}>
+          <div className="relative">
+            <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-brand-soft">
+              <IconGlobe size={15} />
+            </span>
+            <select id="language" aria-label={t("界面语言")} value={preference}
+              className="h-9 min-w-44 rounded-[10px] border border-line-strong bg-field pl-9 pr-8 text-[13px] text-text transition-colors hover:border-brand-soft/60"
+              onChange={e => {
+                const previous = preference;
+                const apply = (value: Language, restoring = false) => {
+                  setQuery("");
+                  if (!setLanguage(value)) onNotify(t("语言偏好无法保存，本次仍可使用"), "err");
+                  setStatus(restoring ? "已撤销" : "已保存");
+                };
+                apply(e.currentTarget.value as Language);
+                setUndo(() => () => { apply(previous, true); setUndo(null); });
+              }}>
+              <option value="system">{t("跟随系统")}{preference === "system" ? " · " + languages[locale] : ""}</option>
+              {Object.entries(languages).map(([id, name]) => <option key={id} lang={id} value={id}>{name}</option>)}
+            </select>
+            <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-faint">
+              <IconChevron size={14} />
+            </span>
+          </div>
+        </Row>
+        <Row
+          title={t("界面主题")}
+          desc={t("切换控制面板的深色 / 浅色外观（仅影响控制面板，不影响桌面壁纸呈现）")}
+        >
+          <Segmented<ThemeMode>
+            label={t("界面主题")}
+            value={s.theme_mode ?? "dark"}
+            onChange={(v) => void patch({ theme_mode: v })}
+            options={[
+              { value: "dark", label: t("暗色") },
+              { value: "light", label: t("亮色") },
+            ]}
+          />
+        </Row>
+
+        <Row
+          title={t("跟随当前视频主色调")}
+          desc={t("自动提取当前正在应用的视频壁纸主要色彩，动态适配界面强调色与背景极光氛围")}
+        >
+          <Toggle
+            label={t("跟随当前视频主色调")}
+            checked={Boolean(s.theme_follow_video)}
+            onChange={(v) => void patch({ theme_follow_video: v })}
+          />
+        </Row>
+
+        {s.theme_follow_video && (
+          <div className="flex flex-wrap items-center justify-between gap-3 py-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="flex items-center -space-x-1.5">
+                <span
+                  className="h-5 w-5 rounded-full border border-line-strong shadow-sm"
+                  style={{ backgroundColor: themeInfo.primaryHex }}
+                  title={t("主色调 {0}", themeInfo.primaryHex)}
+                />
+                <span
+                  className="h-5 w-5 rounded-full border border-line-strong shadow-sm"
+                  style={{ backgroundColor: themeInfo.secondaryHex }}
+                  title={t("辅色调 {0}", themeInfo.secondaryHex)}
+                />
+              </div>
+              <span className="truncate text-[12px] text-muted">
+                {themeInfo.status === "extracted" && themeInfo.sourceName
+                  ? t("提取自「{0}」", themeInfo.sourceName)
+                  : themeInfo.status === "extracting"
+                    ? t("正在提取视频主色…")
+                    : t("当前未应用视频壁纸，已回退默认色调")}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 font-mono text-[11px] uppercase text-faint tabular-nums">
+              <span>{themeInfo.primaryHex}</span>
+              <span>·</span>
+              <span>{themeInfo.secondaryHex}</span>
+            </div>
+          </div>
+        )}
+      </Section>
+
+      <Section title={t("交互与预览")} icon={<IconBolt size={14} />}>
+        <Row title={t("界面动效")} desc={t("减少动效会关闭页面转场、卡片缩放和自动预览，桌面壁纸继续播放")}>
+          <Segmented label={t("界面动效")} value={options.motion} onChange={motion => change({ motion })}
+            options={[{value:"system",label:t("跟随系统")},{value:"reduce",label:t("减少动效")}]} />
+        </Row>
+        <Row title={t("悬停预览")} desc={reduced ? t("减少动效期间暂停预览，保留你的选择") : t("鼠标停留在壁纸卡片时播放场景或静音视频")}>
+          <Toggle label={t("悬停预览")} checked={options.preview} onChange={preview => change({preview})} />
+        </Row>
+        <Row title={t("视频预览延迟")} desc={t("延长等待时间，避免快速扫过卡片时频繁加载视频")}>
+          <fieldset disabled={!options.preview || reduced} className="disabled:opacity-45">
+            <Segmented label={t("视频预览延迟")} value={options.delay} onChange={delay => change({delay})}
+              options={[{value:0,label:t("即时")},{value:140,label:"140 ms"},{value:400,label:"400 ms"}]} />
+          </fieldset>
+        </Row>
+        <Row title={t("紧凑布局")} desc={t("缩小壁纸卡片和间距，每行显示更多内容")}>
+          <Toggle label={t("紧凑布局")} checked={options.compact} onChange={compact => change({compact})} />
+        </Row>
+      </Section>
+
+      <Section title={t("性能与画质")} icon={<IconCpu size={14} />}>
+        <Row
+          title={t("抗锯齿")}
+          desc={t("所有档位保留显示器原生分辨率。2K 可选精细，4K 建议先用原生。更高档位通过超采样平滑边缘，会增加 GPU 负载。")}
+        >
+          <Segmented<AntiAliasingMode>
+            label={t("抗锯齿")}
+            value={s.anti_aliasing ?? "none"}
+            onChange={(v) => void patch({ anti_aliasing: v })}
+            options={[
+              { value: "none", label: t("原生") },
+              { value: "msaa2", label: t("轻度") },
+              { value: "msaa4", label: t("精细") },
+              { value: "msaa8", label: t("极致") },
+            ]}
+          />
+        </Row>
+
+        <Row
+          title={t("视频加载")}
+          desc={t("磁盘：按需流式读取（省内存）；内存：常驻内存循环播放（零磁盘唤醒，单文件上限 384MB）")}
+        >
+          <Segmented<VideoLoadMode>
+            label={t("视频加载方式")}
+            value={s.video_load_mode ?? "disk"}
+            onChange={(v) => void patch({ video_load_mode: v })}
+            options={[
+              { value: "disk", label: t("磁盘") },
+              { value: "memory", label: t("内存") },
+            ]}
+          />
+        </Row>
+
+        <Row title={t("场景帧率上限")} desc={t("内置场景动画的渲染帧率上限；视频按原帧率解码播放")}>
+          <Segmented
+            label={t("帧率上限")}
+            value={s.fps_cap}
+            onChange={(v) => void patch({ fps_cap: v })}
+            options={[
+              { value: 30, label: "30" },
+              { value: 60, label: "60" },
+              { value: 120, label: "120" },
+              { value: 0, label: t("不限") },
+            ]}
+          />
+        </Row>
+
+        <Row title={t("电池供电时降帧")} desc={s.pause_on_battery ? t("电池供电时将直接暂停，关闭电池暂停后可调节帧率") : t("笔记本切换电池供电后自动限制渲染帧率")}>
+          <fieldset disabled={s.pause_on_battery} className="transition-opacity disabled:opacity-45">
+          <Segmented
+            label={t("电池模式帧率")}
+            value={s.battery_fps}
+            onChange={(v) => void patch({ battery_fps: v })}
+            options={[
+              { value: 24, label: "24" },
+              { value: 30, label: "30" },
+              { value: 60, label: "60" },
+            ]}
+          />
+          </fieldset>
+        </Row>
+
+        <Row title={t("电池供电时暂停动画")} desc={t("拔掉电源后直接暂停壁纸，最大限度延长续航")}>
+          <Toggle
+            label={t("电池时暂停")}
+            checked={s.pause_on_battery}
+            onChange={(v) => void patch({ pause_on_battery: v })}
+          />
+        </Row>
+      </Section>
+
+      <Section title={t("智能暂停与音频")} icon={<IconShield size={14} />}>
+        <Row
+          title={t("其他应用程序全屏时")}
+          desc={t("检测到游戏或全屏应用时的壁纸运行策略；「停止」将销毁壁纸进程以彻底释放内存与显存")}
+        >
+          <div className="relative">
+            <select
+              aria-label={t("其他应用程序全屏时")}
+              value={s.fullscreen_action ?? "pause_all"}
+              onChange={(e) => void patch({ fullscreen_action: e.target.value as FullscreenAction })}
+              className="h-9 min-w-[184px] appearance-none rounded-[10px] border border-line-strong bg-field pl-3 pr-8 text-[12.5px] text-text transition-colors hover:border-brand-soft/40 focus:border-brand-soft/60 focus:outline-none"
+            >
+              <option value="keep">{t("保持运行")}</option>
+              <option value="pause_per_monitor">{t("按显示器暂停")}</option>
+              <option value="pause_all">{t("暂停所有")}</option>
+              <option value="stop">{t("停止（释放内存）")}</option>
+            </select>
+            <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-faint">
+              <IconChevron size={14} />
+            </span>
+          </div>
+        </Row>
+
+        <Row
+          title={t("其他应用程序全屏时（音频）")}
+          desc={t("全屏期间对壁纸声音的处理（如副屏保持画面运行但自动静音）")}
+        >
+          <Segmented<AudioReaction>
+            label={t("其他应用程序全屏时的音频行为")}
+            value={s.fullscreen_audio_action ?? "mute"}
+            onChange={(v) => void patch({ fullscreen_audio_action: v })}
+            options={[
+              { value: "mute", label: t("静音") },
+              { value: "keep", label: t("保持运行") },
+              { value: "pause", label: t("暂停") },
+            ]}
+          />
+        </Row>
+
+        <Row
+          title={t("其他应用程序播放音频时")}
+          desc={t("检测到音乐、视频或游戏等其他程序正在发声时自动响应（自动排除 LumaWall 自身声音）")}
+        >
+          <Segmented<AudioReaction>
+            label={t("其他应用程序播放音频时")}
+            value={s.other_audio_action ?? "keep"}
+            onChange={(v) => void patch({ other_audio_action: v })}
+            options={[
+              { value: "mute", label: t("静音") },
+              { value: "keep", label: t("保持运行") },
+              { value: "pause", label: t("暂停") },
+            ]}
+          />
+        </Row>
+
+        <Row title={t("其他窗口最大化时暂停")} desc={t("当浏览器或办公软件最大化覆盖桌面时暂停，零后台 GPU 占用")}>
+          <Toggle
+            label={t("最大化时暂停")}
+            checked={s.pause_on_maximized}
+            onChange={(v) => void patch({ pause_on_maximized: v })}
+          />
+        </Row>
+
+        <Row title={t("全局静音")} desc={t("强制关闭所有视频与网页壁纸的声音输出")}>
+          <Toggle
+            label={t("全局静音")}
+            checked={s.mute_all}
+            onChange={(v) => void patch({ mute_all: v })}
+          />
+        </Row>
+      </Section>
+
+      <Section title={t("桌面引擎")} icon={<IconMonitor size={14} />}>
+        <Row
+          title={t("桌面图标不透明度")}
+          desc={t("调节原生桌面图标透明度以更好欣赏壁纸（100% 时不修改原生窗口；退出或还原自动恢复 100%）")}
+        >
+          <div className="flex w-[220px] items-center gap-2">
+            <button className="rounded-md p-1 text-muted hover:bg-chip disabled:opacity-35"
+              aria-label={t("恢复图标不透明度")} title={t("恢复到 100%")} disabled={iconOpacity === 100}
+              onClick={() => handleOpacityCommit(100)}><IconRestore size={14} /></button>
+            <Slider
+              label={t("桌面图标不透明度")}
+              value={iconOpacity}
+              min={0}
+              max={100}
+              step={0.5}
+              onChange={handleOpacityChange}
+              onCommit={handleOpacityCommit}
+              format={(v) => `${Math.round(v)}%`}
+            />
+          </div>
+        </Row>
+
+        <Row
+          title={t("壁纸接管状态")}
+          desc={
+            state.runtime.desktop_hidden
+              ? t("当前显示 Windows 原生壁纸")
+              : state.runtime.fullscreen_stopped
+                ? t("全屏策略已暂时释放壁纸窗口以节约内存")
+                : t("已接管 {0} 块显示器", state.runtime.applied || Object.keys(state.assignments).length)
+          }
+        >
+          <div className="flex gap-2">
+            <Button size="sm" variant="soft" icon={<IconRestore size={12} />} onClick={onRestore}>
+              {t("还原桌面")}
+            </Button>
+            <Button size="sm" variant="primary" onClick={onReapply}>
+              {t("重新应用")}
+            </Button>
+          </div>
+        </Row>
+
+        <Row title={t("桌面层句柄")} desc={t("壁纸所挂载的 WorkerW 背景层句柄（仅重绘背景层，不干扰图标整理软件）")}>
+          <span className="rounded-md border border-line bg-field px-2 py-1 font-mono text-[11.5px] text-muted tabular-nums">
+            {state.runtime.worker ?? "—"}
+          </span>
+        </Row>
+
+        {state.runtime.last_error && (
+          <div className="py-3">
+            <div className="flex items-start gap-2 rounded-[10px] border border-danger/30 bg-danger/10 p-2.5">
+              <span className="mt-0.5 text-danger">
+                <IconX size={14} />
+              </span>
+              <p className="text-[11.5px] leading-relaxed text-danger">{errorText(state.runtime.last_error)}</p>
+            </div>
+          </div>
+        )}
+      </Section>
+
+      <Section title={t("启动与常驻")} icon={<IconBolt size={14} />}>
+        <Row title={t("开机自启")} desc={t("登录 Windows 后自动在托盘运行并接管桌面壁纸")}>
+          <Toggle
+            label={t("开机自启")}
+            checked={s.autostart}
+            onChange={(v) => void patch({ autostart: v })}
+          />
+        </Row>
+        <Row title={t("启动时静默最小化到托盘")} desc={t("打开程序时不主动弹出控制面板窗口")}>
+          <Toggle
+            label={t("启动时最小化")}
+            checked={s.start_hidden}
+            onChange={(v) => void patch({ start_hidden: v })}
+          />
+        </Row>
+        <Row title={t("启动后自动应用壁纸")} desc={t("关闭后需要手动点击「重新应用」才会接管桌面")}>
+          <Toggle
+            label={t("启动后自动应用")}
+            checked={s.apply_on_start}
+            onChange={(v) => void patch({ apply_on_start: v })}
+          />
+        </Row>
+      </Section>
+
+      <Section title={t("数据与关于")} icon={<IconFolder size={14} />}>
+        <div className="py-3.5">
+          <div className="flex items-center justify-between gap-6">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <p className="text-[13px] font-medium text-text">{t("当前版本")}</p>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openExternalUrl(DEFAULT_REPO_URL).catch((err) => onNotify(String(err), "err"))
+                  }
+                  title={t("访问 GitHub 仓库")}
+                  aria-label={t("访问 GitHub 仓库")}
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-line bg-chip transition-all hover:border-line-strong hover:bg-chip-hover active:scale-95"
+                >
+                  <img
+                    src={githubIcon}
+                    alt="GitHub"
+                    width={14}
+                    height={14}
+                    draggable={false}
+                    className="lw-github-icon h-3.5 w-3.5 select-none opacity-90"
+                  />
+                </button>
+                <Badge tone="brand">v{state.version}</Badge>
+              </div>
+              <p className="mt-0.5 text-[11.5px] leading-relaxed text-faint">
+                {t("LumaWall Windows 动态壁纸引擎")}
+              </p>
+            </div>
+            <div className="shrink-0">
+              <Button
+                size="sm"
+                variant="soft"
+                icon={<IconRefresh size={13} />}
+                loading={checkingUpdate}
+                onClick={() => void handleCheckUpdate()}
+              >
+                {t("检查更新")}
+              </Button>
+            </div>
+          </div>
+
+          {updateError && (
+            <div className="mt-3 flex items-start gap-2 rounded-[10px] border border-danger/30 bg-danger/10 px-3 py-2">
+              <span className="mt-0.5 shrink-0 text-danger">
+                <IconX size={13} />
+              </span>
+              <p className="text-[11.5px] leading-relaxed text-danger">{updateError}</p>
+            </div>
+          )}
+
+          {updateResult && !updateError && (
+            updateResult.has_update ? (
+              <div className="mt-3 rounded-[12px] border border-brand-soft/35 bg-brand/12 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Badge tone="brand">{t("发现新版本 v")}{updateResult.latest_version}</Badge>
+                    {updateResult.pub_date && (
+                      <span className="font-mono text-[11px] text-faint tabular-nums">
+                        {updateResult.pub_date.slice(0, 10)}
+                      </span>
+                    )}
+                  </div>
+                  {(updateResult.download_url || updateResult.release_url) && (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      icon={<IconExternal size={12} />}
+                      onClick={() => {
+                        const target = updateResult.download_url ?? updateResult.release_url;
+                        if (target) {
+                          void openExternalUrl(target).catch((err) => onNotify(String(err), "err"));
+                        }
+                      }}
+                    >
+                      {t("前往下载")}
+                    </Button>
+                  )}
+                </div>
+                {updateResult.notes && (
+                  <p className="mt-2 line-clamp-4 whitespace-pre-line text-[11.5px] leading-relaxed text-muted">
+                    {updateResult.notes}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className="mt-3 flex items-center gap-2 rounded-[10px] border border-ok/30 bg-ok/10 px-3 py-2 text-[11.5px] text-ok">
+                <IconCheck size={13} />
+                <span>{t("当前已是最新版本 v{0}", updateResult.latest_version)}</span>
+              </div>
+            )
+          )}
+        </div>
+
+        <Row title={t("本地数据目录")} desc={t("壁纸库索引、缩略图缓存与应用配置")}>
+          <Button
+            size="sm"
+            variant="soft"
+            icon={<IconExternal size={12} />}
+            onClick={async () => {
+              try {
+                await revealDataDir();
+              } catch (err) {
+                onNotify(String(err), "err");
+              }
+            }}
+          >
+            {t("打开目录")}
+          </Button>
+        </Row>
+        <div className="py-2.5">
+          <p className="break-all rounded-[9px] border border-line bg-field px-3 py-2 font-mono text-[11px] text-faint">
+            {state.data_dir}
+          </p>
+        </div>
+        <Row title={t("退出 LumaWall")} desc={t("自动脱离并清理壁纸窗口、恢复系统壁纸与图标不透明度")}>
+          <Button
+            size="sm"
+            variant="danger"
+            icon={<IconPower size={13} />}
+            onClick={async () => {
+              try {
+                await quitApp();
+              } catch (err) {
+                onNotify(String(err), "err");
+              }
+            }}
+          >
+            {t("退出应用")}
+          </Button>
+        </Row>
+      </Section>
+      </MatchingSections>
+
+      <p className="px-1 text-[11.5px] leading-relaxed text-faint/85">
+        {t("说明：场景动画由内置 WebGL / Canvas 引擎驱动，不解析 Wallpaper Engine 的 .pkg 场景包；视频与网页类 WE 工程可直接拖入导入。")}
+      </p>
+    </div>
+  );
+}

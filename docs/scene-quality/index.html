@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LumaWall · 高分屏画质对比</title>
+<style>
+*{box-sizing:border-box}
+body{background:#0b0b13;color:#efeefa;font:15px/1.7 "Microsoft YaHei",sans-serif;margin:4vw auto;padding:0 20px;max-width:1260px}
+p,figcaption{color:#b7b6cc} h1{font-size:26px;margin:0} h2{font-size:17px;margin:32px 0 10px}
+section{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}figure{margin:0}
+img{display:block;width:100%;border-radius:10px;outline:1px solid #ffffff18}figcaption{margin-top:6px}
+@media(max-width:800px){section{grid-template-columns:1fr}}
+</style>
+<h1>LumaWall · 高分屏画质对比</h1>
+<p>同一场景、相同参数，固定在第 3.8 秒。以下均为 Edge 模拟高分屏时的 600 × 300 像素局部截图，点击可打开原图。</p>
+<main></main>
+<script>
+for(const [scene,title] of [['waves','丝绸波纹'],['grid','霓虹网格']]){
+  for(const [scale,res] of [['2','4K · 200% 缩放'],['1.25','2K · 125% 缩放']]){
+    const heading=document.createElement('h2')
+    heading.textContent=title+'　'+res
+    const pair=document.createElement('section')
+    for(const [phase,label] of [['before','旧版 · 默认'],['after','新版 · 原生']]){
+      const file=phase+scene+scale+'.png'
+      const size=phase==='after'?(scale==='2'?'3840 × 2160':'2560 × 1440'):(scale==='2'?'1920 × 1080':'2048 × 1152')
+      pair.insertAdjacentHTML('beforeend',`<figure><a href="${file}"><img alt="${title} ${label}" src="${file}"></a><figcaption>${label}　${size}</figcaption></figure>`)
+    }
+    document.querySelector('main').append(heading,pair)
+  }
+}
+</script>
+</html>
