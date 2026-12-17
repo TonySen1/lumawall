@@ -4,8 +4,10 @@ mod app;
 mod audio;
 mod desktop;
 mod media;
+mod screensaver;
 mod store;
 mod we;
+mod web_storage;
 mod win32;
 
 use app::{Inner, RuntimeInfo};
@@ -50,6 +52,12 @@ pub struct WallpaperPatch {
 #[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsPatch {
+    #[serde(alias = "screensaver_enabled")]
+    pub screensaver_enabled: Option<bool>,
+    #[serde(alias = "screensaver_minutes")]
+    pub screensaver_minutes: Option<u32>,
+    #[serde(alias = "screensaver_source")]
+    pub screensaver_source: Option<String>,
     pub autostart: Option<bool>,
     #[serde(alias = "pause_on_fullscreen")]
     pub pause_on_fullscreen: Option<bool>,
@@ -158,14 +166,26 @@ fn get_monitors(app: AppHandle) -> Vec<MonitorInfo> {
 }
 
 #[tauri::command]
-fn get_payload(app: AppHandle, state: State<'_, AppState>, monitor: String) -> Option<Payload> {
+fn get_payload(
+    window: tauri::Window,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    monitor: String,
+) -> Option<Payload> {
+    let saver = window.label().starts_with("lw-saver-");
     let inner = state.0.clone();
     let monitors = desktop::list_monitors(&app);
     let m = monitors.iter().find(|x| x.key == monitor)?;
     let (settings, wallpaper) = {
         let data = inner.store.lock().ok()?;
-        let id = data.assignments.get(&monitor).cloned()?;
-        (data.settings.clone(), data.get(&id).cloned()?)
+        let source = &data.settings.screensaver_source;
+        let selected = if saver && !source.is_empty() {
+            data.get(source).filter(|wp| !wp.missing)
+        } else {
+            None
+        };
+        let wp = selected.or_else(|| data.get(data.assignments.get(&monitor)?))?;
+        (data.settings.clone(), wp.clone())
     };
     let (paused, reason, on_battery, force_mute, fs_monitors) = inner
         .runtime
@@ -180,6 +200,11 @@ fn get_payload(app: AppHandle, state: State<'_, AppState>, monitor: String) -> O
             )
         })
         .unwrap_or((false, None, false, false, Vec::new()));
+    if saver {
+        return Some(desktop::build_payload(
+            &inner, m, &wallpaper, &settings, false, None, on_battery, true,
+        ));
+    }
     let mon_paused = paused
         || (settings.fullscreen_action == "pause_per_monitor"
             && fs_monitors.contains(&monitor));
@@ -432,6 +457,9 @@ fn remove_wallpaper(app: AppHandle, state: State<'_, AppState>, id: String) -> R
     {
         let mut data = inner.store.lock().map_err(|e| e.to_string())?;
         data.wallpapers.retain(|w| w.id != id);
+        if data.settings.screensaver_source == id {
+            data.settings.screensaver_source.clear();
+        }
         let keys: Vec<String> = data
             .assignments
             .iter()
@@ -445,6 +473,7 @@ fn remove_wallpaper(app: AppHandle, state: State<'_, AppState>, id: String) -> R
     for ext in media::THUMB_EXTS {
         let _ = std::fs::remove_file(inner.thumbs_file(&id, ext));
     }
+    web_storage::remove(&inner, &id);
     media::evict_video_cache(&inner, &id);
     notify(&app, &inner)
 }
@@ -604,6 +633,15 @@ fn update_settings(
     {
         let mut data = inner.store.lock().map_err(|e| e.to_string())?;
         let s = &mut data.settings;
+        if let Some(v) = patch.screensaver_enabled {
+            s.screensaver_enabled = v;
+        }
+        if let Some(v) = patch.screensaver_minutes {
+            s.screensaver_minutes = v.clamp(1, 120);
+        }
+        if let Some(v) = patch.screensaver_source {
+            s.screensaver_source = v;
+        }
         if let Some(v) = patch.autostart {
             s.autostart = v;
         }
@@ -1107,6 +1145,7 @@ fn spawn_watchdog(app: AppHandle) {
         .name("lumawall-watchdog".into())
         .spawn(move || {
             win32::init_com_multithreaded();
+            let mut saver = screensaver::Controller::default();
             let mut tick: u64 = 0;
             let mut on_battery = win32::on_battery();
             let mut fg_state = win32::ForegroundState::default();
@@ -1154,9 +1193,10 @@ fn spawn_watchdog(app: AppHandle) {
                     cached_monitors = desktop::list_monitors(&app);
                 }
 
-                let need_fs = settings.fullscreen_action != "keep"
+                let need_fs = settings.screensaver_enabled
+                    || settings.fullscreen_action != "keep"
                     || settings.fullscreen_audio_action != "keep";
-                if tick % 5 == 0 {
+                if tick == 1 || tick % 5 == 0 {
                     if need_fs || settings.pause_on_maximized {
                         let rects: Vec<(String, i32, i32, i32, i32)> = cached_monitors
                             .iter()
@@ -1171,6 +1211,14 @@ fn spawn_watchdog(app: AppHandle) {
                         fg_state = win32::ForegroundState::default();
                     }
                 }
+
+                saver.poll(
+                    &app,
+                    &settings,
+                    &cached_monitors,
+                    !fg_state.fullscreen_monitors.is_empty()
+                        || (on_battery && settings.pause_on_battery),
+                );
 
                 // 每 ~600ms 探测一次是否有其他程序正在输出音频（仅开启策略时执行）
                 if settings.other_audio_action != "keep" {
@@ -1526,6 +1574,8 @@ pub fn run() {
             assign,
             assign_all,
             save_thumbnail,
+            screensaver::preview_screensaver,
+            screensaver::open_system_screensaver,
             preview_desktop_icon_opacity,
             update_settings,
             set_ui_language,

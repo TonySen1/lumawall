@@ -7,6 +7,11 @@ import { WallpaperRoot } from "./wallpaper/WallpaperRoot";
 const params = new URLSearchParams(window.location.search);
 const isWallpaper = params.get("view") === "wallpaper";
 
+if (isWallpaper && params.has("saver")) {
+  document.documentElement.style.cursor = "none";
+  document.getElementById("root")!.style.pointerEvents = "none";
+}
+
 if (!isWallpaper) {
   document.documentElement.dataset.app = "ui";
   try {

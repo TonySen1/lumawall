@@ -214,7 +214,8 @@ export function WallpaperRoot() {
   }, []);
 
   if (!payload || !payload.kind) {
-    return <div className="h-full w-full bg-ink-950" />;
+    const saver = new URLSearchParams(window.location.search).has("saver");
+    return <div className={saver ? "h-full w-full bg-black" : "h-full w-full bg-ink-950"} />;
   }
 
   const effectiveMuted = payload.muted || forceMute;

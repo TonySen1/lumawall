@@ -71,6 +71,10 @@ pub struct Wallpaper {
     pub web_props: serde_json::Map<String, serde_json::Value>,
 }
 
+fn default_saver_minutes() -> u32 {
+    5
+}
+
 fn default_fit() -> String {
     "cover".into()
 }
@@ -118,6 +122,12 @@ fn default_update_url() -> String {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Settings {
+    #[serde(default)]
+    pub screensaver_enabled: bool,
+    #[serde(default = "default_saver_minutes")]
+    pub screensaver_minutes: u32,
+    #[serde(default)]
+    pub screensaver_source: String,
     pub autostart: bool,
     pub pause_on_fullscreen: bool,
     pub pause_on_battery: bool,
@@ -172,6 +182,9 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            screensaver_enabled: false,
+            screensaver_minutes: default_saver_minutes(),
+            screensaver_source: String::new(),
             autostart: false,
             pause_on_fullscreen: true,
             pause_on_battery: false,
@@ -604,6 +617,9 @@ mod tests {
             "start_hidden": false
         }"#;
         let parsed: Settings = serde_json::from_str(json).expect("deserialize legacy settings");
+        assert!(!parsed.screensaver_enabled);
+        assert_eq!(parsed.screensaver_minutes, 5);
+        assert!(parsed.screensaver_source.is_empty());
         assert!(parsed.mute_all);
         assert_eq!(parsed.audio_input_device, "");
         assert_eq!(parsed.audio_recording_volume, 100);

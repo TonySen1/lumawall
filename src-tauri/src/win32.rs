@@ -176,6 +176,7 @@ extern "system" {
     pub fn GetForegroundWindow() -> Hwnd;
     pub fn GetWindowLongPtrW(hWnd: Hwnd, nIndex: i32) -> isize;
     pub fn SetWindowLongPtrW(hWnd: Hwnd, nIndex: i32, dwNewLong: isize) -> isize;
+    fn GetLastInputInfo(info: *mut LastInputInfo) -> i32;
     pub fn GetCursorPos(lpPoint: *mut Point) -> i32;
     fn WindowFromPoint(point: Point) -> Hwnd;
     fn GetAsyncKeyState(key: i32) -> i16;
@@ -1461,6 +1462,25 @@ pub fn desktop_background((x, y): (i32, i32)) -> bool {
             && element
                 .CurrentControlType()
                 .is_ok_and(|t| t == UIA_ListControlTypeId || t == UIA_PaneControlTypeId)
+    }
+}
+
+#[repr(C)]
+struct LastInputInfo {
+    size: u32,
+    time: u32,
+}
+
+pub fn last_input() -> Option<(u32, u32)> {
+    let mut info = LastInputInfo {
+        size: std::mem::size_of::<LastInputInfo>() as u32,
+        time: 0,
+    };
+    unsafe {
+        if GetLastInputInfo(&mut info) == 0 {
+            return None;
+        }
+        Some((info.time, (GetTickCount64() as u32).wrapping_sub(info.time)))
     }
 }
 

@@ -71,7 +71,7 @@ pub struct Payload {
     pub audio_reload_seq: u64,
 }
 
-fn encode_path(s: &str) -> String {
+pub(crate) fn encode_path(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {

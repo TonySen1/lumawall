@@ -14,6 +14,7 @@ import {
   previewDesktopIconOpacity,
   quitApp,
   revealDataDir,
+  screensaverAction,
   setAudioMeterActive,
   updateSettings,
 } from "../lib/api";
@@ -42,6 +43,7 @@ import {
   IconMonitor,
   IconPalette,
   IconPower,
+  IconPlay,
   IconRefresh,
   IconRestore,
   IconSearch,
@@ -108,7 +110,8 @@ function MatchingSections({ children, query, reset }: { children: ReactNode; que
       if (!isValidElement<{title?: string; desc?: string}>(row)) return false;
       const extra = title === t("数据与关于") ? t("版本 更新 github") : title === t("外观与主题") ? t("主色调") : t("错误");
       const languageNames = row.props.title === t("界面语言") ? Object.values(languages).join(" ") + " language 语言 語言 言語" : "";
-      const text = [title, languageNames, row.type === Row ? row.props.title : extra, row.props.desc].join(" ").toLowerCase();
+      const aliases = title === t("屏幕保护程序") ? "屏保 螢幕保護 screensaver screen saver" : "";
+      const text = [title, aliases, languageNames, row.type === Row ? row.props.title : extra, row.props.desc].join(" ").toLowerCase();
       return terms.every(term => text.includes(term));
     });
     return visible.length ? <Section title={title} icon={icon}>{visible}</Section> : null;
@@ -136,6 +139,9 @@ export function SettingsView({
   onReapply: () => void;
 }) {
   const s = state.settings;
+  const sources = state.wallpapers.filter(w => !w.missing);
+  const saverSource = sources.some(w => w.id === s.screensaver_source) ? s.screensaver_source : "";
+  const saverSelect = "h-9 max-w-[min(220px,32vw)] rounded-[10px] border border-line-strong bg-field px-3 text-[13px] text-text hover:border-brand-soft/60";
   const [query, setQuery] = useState("");
   const search = useRef<HTMLInputElement>(null);
   const { options, reduced, change: changeLocal } = useContext(Interactions);
@@ -526,6 +532,39 @@ export function SettingsView({
         </Row>
         <Row title={t("紧凑布局")} desc={t("缩小壁纸卡片和间距，每行显示更多内容")}>
           <Toggle label={t("紧凑布局")} checked={options.compact} onChange={compact => change({compact})} />
+        </Row>
+      </Section>
+
+      <Section title={t("屏幕保护程序")} icon={<IconMonitor size={14} />}>
+        <Row title={t("自动启动屏保")} desc={t("仅在 LumaWall 运行时生效，全屏应用播放期间跳过")}>
+          <Toggle label={t("自动启动屏保")} checked={s.screensaver_enabled}
+            onChange={screensaver_enabled => void patch({ screensaver_enabled })} />
+        </Row>
+        <Row title={t("空闲等待时间")} desc={t("从最后一次键盘或鼠标操作开始计时")}>
+          <select aria-label={t("空闲等待时间")} className={saverSelect} value={s.screensaver_minutes}
+            onChange={e => void patch({ screensaver_minutes: Number(e.target.value) })}>
+            {[1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120].map(n =>
+              <option key={n} value={n}>{t("{0} 分钟", n)}</option>)}
+          </select>
+        </Row>
+        <Row title={t("屏保内容")} desc={t("可为所有屏幕指定同一张壁纸。未分配壁纸的屏幕显示黑色。")}>
+          <select aria-label={t("屏保内容")} className={saverSelect} value={saverSource}
+            onChange={e => void patch({ screensaver_source: e.target.value })}>
+            <option value="">{t("跟随各屏幕壁纸")}</option>
+            {sources.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
+          </select>
+        </Row>
+        <Row title={t("全屏预览")} desc={t("移动鼠标或按任意键退出。屏保不会锁定电脑。")}>
+          <Button size="sm" variant="primary" icon={<IconPlay size={12} />} disabled={saving > 0}
+            onClick={() => void screensaverAction("preview_screensaver").catch(e => onNotify(errorText(e), "err"))}>
+            {t("预览屏保")}
+          </Button>
+        </Row>
+        <Row title={t("Windows 屏幕保护程序")} desc={t("在系统中设置恢复时显示登录屏幕")}>
+          <Button size="sm" icon={<IconExternal size={12} />}
+            onClick={() => void screensaverAction("open_system_screensaver").catch(e => onNotify(errorText(e), "err"))}>
+            {t("打开系统设置")}
+          </Button>
         </Row>
       </Section>
 

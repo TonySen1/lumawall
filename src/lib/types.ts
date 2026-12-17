@@ -87,6 +87,9 @@ export interface Settings {
   apply_on_start: boolean;
   start_hidden: boolean;
   anti_aliasing: AntiAliasingMode;
+  screensaver_enabled: boolean;
+  screensaver_minutes: number;
+  screensaver_source: string;
   desktop_icon_opacity: number;
   fullscreen_action: FullscreenAction;
   fullscreen_audio_action: AudioReaction;

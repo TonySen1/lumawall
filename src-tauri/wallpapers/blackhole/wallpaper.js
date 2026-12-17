@@ -50,17 +50,28 @@
     return d;
   }
   const settings = Object.assign({}, DEFAULTS);
+  // Compare the host snapshot at the last panel edit with the next startup.
+  // Unchanged host properties must not overwrite more recent in-wallpaper edits.
+  const hostValues = Object.create(null);
+  let savedHost = {};
   try {
     const saved = JSON.parse(localStorage.getItem(STORE_KEY) || '{}');
+    savedHost = saved.__host || {};
     for (const k of Object.keys(DEFAULTS)) if (k in saved) settings[k] = sanitize(k, saved[k]);
   } catch (err) { /* first run, or storage blocked: the wallpaper still runs */ }
   let saveTimer = 0;
+  function flushSave() {
+    if (!saveTimer) return;
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+    try { localStorage.setItem(STORE_KEY, JSON.stringify({ ...settings, __host: hostValues })); } catch (err) { /* read-only storage */ }
+  }
   function save() {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      try { localStorage.setItem(STORE_KEY, JSON.stringify(settings)); } catch (err) { /* reads-only storage */ }
-    }, 200);
+    saveTimer = setTimeout(flushSave, 200);
   }
+  window.addEventListener('change', flushSave);
+  window.addEventListener('click', flushSave);
 
   /* ---------- Motion state (app.js stepBh / look / Spring) ---------- */
   const bh = { time: 0, orbit: 0, intro: 1 };   // camera clock, orbit angle, arrival 0..1
@@ -571,6 +582,7 @@ registerProcessor('still-scape', StillScape);`;
   const weSeen = {};
   function applyWe(props) {
     let changed = false;
+    let persist = false;
     for (const name of Object.keys(WE_MAP)) {
       const p = props[name];
       if (!p) continue;
@@ -588,13 +600,31 @@ registerProcessor('still-scape', StillScape);`;
       const first = !weSeen[m.key];
       weSeen[m.key] = true;
       const same = typeof DEFAULTS[m.key] === 'number' ? Math.abs(v - DEFAULTS[m.key]) < 1e-3 : v === DEFAULTS[m.key];
-      if (first && same) continue;
+      hostValues[m.key] = v;
+      if (first && (Object.hasOwn(savedHost, m.key) ? savedHost[m.key] === v : same)) continue;
+      // Loading a second display must not schedule a write of its startup defaults.
+      if (!first || Object.hasOwn(savedHost, m.key)) persist = true;
       settings[m.key] = sanitize(m.key, v);
       changed = true;
       hymnSettings(m.key);
     }
-    if (changed) { save(); sync(); resize(); }
+    if (changed) { if (persist) save(); sync(); resize(); }
   }
+  window.addEventListener('storage', (event) => {
+    if (event.key !== STORE_KEY || !event.newValue || saveTimer) return;
+    let incoming;
+    try { incoming = JSON.parse(event.newValue); } catch { return; }
+    if (!incoming || typeof incoming !== 'object') return;
+    for (const k of Object.keys(DEFAULTS)) {
+      if (!(k in incoming)) continue;
+      const value = sanitize(k, incoming[k]);
+      if (value === settings[k]) continue;
+      settings[k] = value;
+      hymnSettings(k);
+    }
+    sync();
+    resize();
+  });
   window.wallpaperPropertyListener = {
     applyUserProperties(props) { applyWe(props || {}); },
     applyGeneralProperties() { /* fps arrives here; the loop follows rAF */ },

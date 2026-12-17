@@ -359,7 +359,7 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn safe_inline_json(v: &serde_json::Value) -> String {
+pub(crate) fn safe_inline_json(v: &serde_json::Value) -> String {
     serde_json::to_string(v)
         .unwrap_or_else(|_| "{}".into())
         .replace('<', "\\u003c")
@@ -818,6 +818,7 @@ fn serve_web_html(
     volume: f32,
     paused: bool,
     web_props: &serde_json::Value,
+    storage: String,
 ) -> std::io::Result<()> {
     let meta = std::fs::metadata(path)?;
     if !meta.is_file() {
@@ -832,7 +833,7 @@ fn serve_web_html(
     let Ok(mut html) = std::fs::read_to_string(path) else {
         return serve_file(request, path, "no-cache", None);
     };
-    let shim = web_audio_shim(muted, volume, paused, web_props);
+    let shim = storage + &web_audio_shim(muted, volume, paused, web_props);
     let lower = html.to_ascii_lowercase();
     if let Some(head_pos) = lower.find("<head") {
         if let Some(rel_end) = lower[head_pos..].find('>') {
@@ -1082,6 +1083,11 @@ fn handle(inner: &Arc<Inner>, token: &str, request: tiny_http::Request) {
                 _ => text_response(request, 404, "no such media"),
             }
         }
+        "storage" => {
+            let mut request = request;
+            let code = crate::web_storage::update(inner, tail, &mut request);
+            text_response(request, code, "");
+        }
         // 网页壁纸：/w/<id>/<相对路径>
         "w" => {
             let (raw_id, rel) = match tail.split_once('/') {
@@ -1144,6 +1150,7 @@ fn handle(inner: &Arc<Inner>, token: &str, request: tiny_http::Request) {
                             w.volume,
                             paused,
                             &web_props,
+                            crate::web_storage::script(inner, &id, token),
                         );
                     } else {
                         let _ = serve_file(request, &canon_target, "no-cache", None);
@@ -1220,6 +1227,44 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::net::TcpStream;
+
+    // Run with Playwright on NODE_PATH and Edge installed.
+    #[test]
+    #[ignore = "requires Edge and Playwright"]
+    fn web_panel_survives_new_media_origin() {
+        use std::sync::Mutex;
+        let dir = std::env::temp_dir().join(format!("lw-panel-{}", random_token()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut wp = crate::we::import("wallpapers/blackhole").unwrap().wallpaper;
+        wp.id = "builtin-blackhole".into();
+        wp.web_props.insert("bhstyle".into(), serde_json::json!("pantagruel"));
+        let mut data = crate::store::StoreData::default();
+        data.wallpapers.push(wp.clone());
+        wp.id = "web-second".into();
+        data.wallpapers.push(wp);
+        for phase in ["write", "read"] {
+            let inner = Arc::new(Inner {
+                store: Mutex::new(data.clone()),
+                save_lock: Mutex::new(()),
+                store_path: dir.join("library.json"),
+                data_dir: dir.clone(),
+                thumbs_dir: dir.clone(),
+                media: Mutex::default(),
+                runtime: Mutex::default(),
+                video_cache: Mutex::default(),
+                audio_reload_seq: Default::default(),
+            });
+            let info = start(inner.clone()).unwrap();
+            *inner.media.lock().unwrap() = info.clone();
+            let status = std::process::Command::new("node")
+                .arg("../scripts/check-web-panel.cjs")
+                .arg(phase)
+                .env("LW_TEST_BASE", info.base)
+                .status().unwrap();
+            assert!(status.success(), "panel {phase} failed");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn parse_range_caps_open_ended_without_affecting_closed_or_suffix() {

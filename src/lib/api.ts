@@ -66,6 +66,9 @@ function mockState(): AppState {
       apply_on_start: true,
       start_hidden: false,
       anti_aliasing: "none",
+      screensaver_enabled: false,
+      screensaver_minutes: 5,
+      screensaver_source: "",
       desktop_icon_opacity: 100,
       fullscreen_action: "pause_all",
       fullscreen_audio_action: "mute",
@@ -267,6 +270,10 @@ export const assign = (monitor: string, wallpaperId: string | null) =>
   call<void>("assign", { monitor, wallpaperId });
 export const assignAll = (wallpaperId: string) => call<void>("assign_all", { wallpaperId });
 export const updateSettings = (patch: Partial<Settings>) => call<void>("update_settings", { patch });
+export async function screensaverAction(command: "preview_screensaver" | "open_system_screensaver") {
+  if (!isTauri) throw new Error(t("浏览器预览模式下不可用"));
+  await invoke<void>(command);
+}
 export const previewDesktopIconOpacity = (opacity: number) =>
   isTauri ? invoke<void>("preview_desktop_icon_opacity", { opacity }) : Promise.resolve();
 export const setPaused = (paused: boolean) => call<void>("set_paused", { paused });
