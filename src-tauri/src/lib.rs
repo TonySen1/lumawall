@@ -4,7 +4,9 @@ mod app;
 mod audio;
 mod desktop;
 mod media;
+mod panel;
 mod screensaver;
+mod smart_pause;
 mod store;
 mod we;
 mod web_storage;
@@ -206,7 +208,7 @@ fn get_payload(
         ));
     }
     let mon_paused = paused
-        || (settings.fullscreen_action == "pause_per_monitor"
+        || (settings.pause_per_display()
             && fs_monitors.contains(&monitor));
     Some(desktop::build_payload(
         &inner,
@@ -689,7 +691,7 @@ fn update_settings(
         if let Some(v) = patch.fullscreen_action {
             if matches!(
                 v.as_str(),
-                "keep" | "pause_per_monitor" | "pause_all" | "stop"
+                "keep" | "pause_per_monitor" | "smart" | "pause_all" | "stop"
             ) {
                 s.pause_on_fullscreen = v != "keep";
                 s.fullscreen_action = v;
@@ -1106,12 +1108,9 @@ fn quit_app(app: AppHandle) {
 }
 
 #[tauri::command]
-fn show_panel(app: AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-    }
+async fn show_panel(app: AppHandle) -> Result<(), String> {
+    panel::request_open(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1156,6 +1155,8 @@ fn spawn_watchdog(app: AppHandle) {
             let mut last_battery = on_battery;
             let mut last_fs_monitors: Vec<String> = Vec::new();
             let mut last_fs_stopped = false;
+            let mut smart = smart_pause::Timer::default();
+            let mut last_released = Vec::new();
             let mut last_force_mute = false;
             let mut last_other_audio = false;
             let mut cached_monitors: Vec<MonitorInfo> = Vec::new();
@@ -1163,6 +1164,7 @@ fn spawn_watchdog(app: AppHandle) {
             loop {
                 std::thread::sleep(Duration::from_millis(200));
                 tick += 1;
+                panel::poll(&app);
 
                 let inner = match app.try_state::<AppState>() {
                     Some(s) => s.0.clone(),
@@ -1266,11 +1268,21 @@ fn spawn_watchdog(app: AppHandle) {
                     Vec::new()
                 };
 
+                let released = smart.update(
+                    settings.fullscreen_action == "smart",
+                    &fs_monitors,
+                    std::time::Instant::now(),
+                );
+                if tick % 5 == 0 {
+                    smart.trim_video_cache(&inner, std::time::Instant::now());
+                }
+                let release_changed = released != last_released;
                 let stop_toggled = fullscreen_stopped != last_fs_stopped;
                 let changed = paused != last_paused
                     || reason != last_reason
                     || on_battery != last_battery
                     || fs_monitors != last_fs_monitors
+                    || release_changed
                     || stop_toggled
                     || force_mute != last_force_mute
                     || other_audio != last_other_audio;
@@ -1281,6 +1293,7 @@ fn spawn_watchdog(app: AppHandle) {
                     last_battery = on_battery;
                     last_fs_monitors = fs_monitors.clone();
                     last_fs_stopped = fullscreen_stopped;
+                    last_released.clone_from(&released);
                     last_force_mute = force_mute;
                     last_other_audio = other_audio;
                     if let Ok(mut rt) = inner.runtime.lock() {
@@ -1288,11 +1301,12 @@ fn spawn_watchdog(app: AppHandle) {
                         rt.reason = reason.clone();
                         rt.on_battery = on_battery;
                         rt.fullscreen_monitors = fs_monitors;
+                        rt.released_monitors = released;
                         rt.fullscreen_stopped = fullscreen_stopped;
                         rt.force_mute = force_mute;
                         rt.other_audio_active = other_audio;
                     }
-                    if stop_toggled {
+                    if stop_toggled || release_changed {
                         if fullscreen_stopped {
                             media::clear_video_cache(&inner);
                         }
@@ -1364,6 +1378,11 @@ async fn set_ui_language(
     if window.label() != "main" {
         return Err("Invalid window".into());
     }
+    if let Ok(dir) = app.path().app_data_dir() {
+        if matches!(locale.as_str(), "zh-CN" | "zh-TW" | "en" | "ja") {
+            let _ = std::fs::write(dir.join("tray-locale"), &locale);
+        }
+    }
     let labels = ui_labels(&locale);
     window.set_title(&labels[5]).map_err(|e| e.to_string())?;
     if let Some(icon) = app.tray_by_id("lumawall-tray") {
@@ -1375,18 +1394,18 @@ async fn set_ui_language(
 }
 
 fn tray(app: &AppHandle) -> tauri::Result<()> {
-    let menu = tray_menu(app, &ui_labels("zh-CN"))?;
+    let locale = app.path().app_data_dir().ok()
+        .and_then(|dir| std::fs::read_to_string(dir.join("tray-locale")).ok())
+        .unwrap_or_default();
+    let labels = ui_labels(&locale);
+    let menu = tray_menu(app, &labels)?;
     let mut builder = TrayIconBuilder::with_id("lumawall-tray")
-        .tooltip("LumaWall 动态壁纸")
+        .tooltip(&labels[5])
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.unminimize();
-                    let _ = w.set_focus();
-                }
+                panel::request_open(app);
             }
             "pause" => {
                 if let Some(state) = app.try_state::<AppState>() {
@@ -1440,11 +1459,7 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
             } = event
             {
                 let app = tray.app_handle();
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.unminimize();
-                    let _ = w.set_focus();
-                }
+                panel::request_open(app);
             }
         });
 
@@ -1461,6 +1476,12 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(panel::Panel::default())
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if !args.iter().any(|arg| arg == "--hidden") {
+                panel::request_open(app);
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
@@ -1516,19 +1537,11 @@ pub fn run() {
             app.manage(Desktop::default());
             app.manage(audio::AudioHub::new(&initial_settings));
 
-            // 控制面板窗口外观
-            if let Some(main) = app.get_webview_window("main") {
-                if let Ok(hwnd) = main.hwnd() {
-                    win32::style_as_app_window(hwnd.0 as isize);
-                }
-                let args: Vec<String> = std::env::args().collect();
-                let hidden = start_hidden_setting || args.iter().any(|a| a == "--hidden");
-                if !hidden {
-                    let _ = main.show();
-                }
+            let hidden = start_hidden_setting || std::env::args().any(|a| a == "--hidden");
+            // No panel on silent startup unless the tray failed to initialize.
+            if tray(&handle).is_err() || !hidden {
+                panel::open(&handle)?;
             }
-
-            tray(&handle).ok();
 
             // 首次应用
             let should_apply = inner
@@ -1553,7 +1566,7 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     api.prevent_close();
-                    let _ = window.hide();
+                    panel::hide(window.app_handle());
                 }
             }
         })
@@ -1588,6 +1601,7 @@ pub fn run() {
             open_external_url,
             quit_app,
             show_panel,
+            panel::save_panel_navigation,
             get_audio_devices,
             preview_audio_params,
             set_audio_consumer,
@@ -1596,6 +1610,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("LumaWall 启动失败")
         .run(|app, event| {
+            // A tray-only process may legitimately have zero windows.
+            if let tauri::RunEvent::ExitRequested { api, code: None, .. } = &event {
+                api.prevent_exit();
+            }
             if let tauri::RunEvent::Exit = event {
                 if let Some(desktop) = app.try_state::<Desktop>() {
                     desktop::shutdown_all(app, &desktop);

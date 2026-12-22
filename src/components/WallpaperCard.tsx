@@ -1,5 +1,5 @@
 import { t } from "../lib/i18n";
-import { useContext } from "react";
+import { createContext, useContext } from "react";
 import { Interactions } from "./Interactions";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AppState, Wallpaper } from "../lib/types";
@@ -34,6 +34,8 @@ export function KindIcon({ kind, size = 14 }: { kind: Wallpaper["kind"]; size?: 
   }
 }
 
+export const PanelVisible = createContext(true);
+
 export function WallpaperPreview({
   state,
   wallpaper,
@@ -47,6 +49,7 @@ export function WallpaperPreview({
   active?: boolean;
   className?: string;
 }) {
+  if (!useContext(PanelVisible)) return null;
   const thumb = thumbUrl(state, wallpaper);
   const accent = wallpaper.accent ?? "#7c3aed";
   const preset = wallpaper.scene?.preset ?? wallpaper.source;
@@ -168,10 +171,19 @@ export const WallpaperCard = memo(function WallpaperCard({
   onDetail: (id: string) => void;
 }) {
   const { options, reduced } = useContext(Interactions);
-  const preview = options.preview && !reduced;
+  const visible = useContext(PanelVisible);
+  const preview = visible && options.preview && !reduced;
   const [hovered, setHovered] = useState(false);
   const [hoverVideoActive, setHoverVideoActive] = useState(false);
   const hoverTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (visible) return;
+    if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
+    hoverTimerRef.current = null;
+    setHoverVideoActive(false);
+    setHovered(false);
+  }, [visible]);
 
   const canHoverVideo = wallpaper.kind === "video" && !wallpaper.missing;
   const hoverVideoSrc = useMemo(() => {

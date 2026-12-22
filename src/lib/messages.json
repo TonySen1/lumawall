@@ -231,6 +231,7 @@
   "智能暂停与音频": ["智慧暫停與音訊","Smart pause and audio","自動一時停止と音声"],
   "其他应用程序全屏时": ["其他應用程式全屏時","When another app is full screen","ほかのアプリが全画面のとき"],
   "保持运行": ["保持執行","Keep playing","再生を続ける"],
+  "智能暂停（3 分钟后按屏释放）": ["智慧暫停（3 分鐘後按螢幕釋放）","Smart pause (unload per display after 3 min)","自動一時停止（3 分後に画面ごとに解放）"],
   "按显示器暂停": ["按顯示器暫停","Pause per display","画面ごとに一時停止"],
   "暂停所有": ["暫停所有","Pause all","すべて一時停止"],
   "停止（释放内存）": ["停止（釋放記憶體）","Stop and free memory","停止してメモリを解放"],

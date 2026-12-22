@@ -349,7 +349,7 @@ pub fn sync_now(app: &AppHandle, inner: &Arc<Inner>, desktop: &Desktop) {
     }
 
     // 统一锁顺序：先完整读取 store 与 runtime 快照并释放锁，再操作 desktop.slots，杜绝潜在死锁
-    let (assignments, settings, wallpaper_map) = {
+    let (mut assignments, settings, wallpaper_map) = {
         let data = match inner.store.lock() {
             Ok(d) => d,
             Err(_) => return,
@@ -366,6 +366,9 @@ pub fn sync_now(app: &AppHandle, inner: &Arc<Inner>, desktop: &Desktop) {
         .runtime
         .lock()
         .map(|r| {
+            for key in &r.released_monitors {
+                assignments.remove(key);
+            }
             (
                 r.desktop_hidden,
                 r.fullscreen_stopped,
@@ -418,7 +421,7 @@ pub fn sync_now(app: &AppHandle, inner: &Arc<Inner>, desktop: &Desktop) {
         let rect = (m.x, m.y, m.width, m.height);
         let revision = revision_of(&wp, fps, settings.mute_all || !wp.audio, audio_reload_seq);
         let mon_paused = paused
-            || (settings.fullscreen_action == "pause_per_monitor"
+            || (settings.pause_per_display()
                 && fs_monitors.contains(&m.key));
         let payload = build_payload(
             inner,
@@ -548,7 +551,7 @@ pub fn broadcast_runtime(app: &AppHandle, inner: &Arc<Inner>, desktop: &Desktop)
         (settings, rt)
     };
     let fps = effective_fps(&settings, rt.on_battery);
-    let per_monitor_fs = settings.fullscreen_action == "pause_per_monitor";
+    let per_monitor_fs = settings.pause_per_display();
     let slot_list: Vec<_> = desktop
         .slots
         .lock()
@@ -1029,12 +1032,18 @@ pub fn needs_resync(monitors: &[MonitorInfo], inner: &Arc<Inner>, desktop: &Desk
             Ok(d) => d,
             Err(_) => return false,
         };
+        let mut assignments = data.assignments.clone();
         let suppress = inner
             .runtime
             .lock()
-            .map(|r| r.desktop_hidden || r.fullscreen_stopped)
+            .map(|r| {
+                for key in &r.released_monitors {
+                    assignments.remove(key);
+                }
+                r.desktop_hidden || r.fullscreen_stopped
+            })
             .unwrap_or(false);
-        (data.assignments.clone(), suppress)
+        (assignments, suppress)
     };
     let slots = match desktop.slots.lock() {
         Ok(s) => s,
@@ -1053,7 +1062,7 @@ pub fn needs_resync(monitors: &[MonitorInfo], inner: &Arc<Inner>, desktop: &Desk
                 }
             }
             Some(slot) => {
-                if slot.hwnd == 0 || !win32::is_attached(slot.hwnd) {
+                if assigned.is_none() || slot.hwnd == 0 || !win32::is_attached(slot.hwnd) {
                     return true;
                 }
                 if slot.rect != (m.x, m.y, m.width, m.height) {

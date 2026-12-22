@@ -1,5 +1,6 @@
 import { t, languages, locale, preference, setLanguage, type Language, errorText } from "../lib/i18n";
 import { Children, isValidElement, useContext } from "react";
+import { PanelVisible } from "./WallpaperCard";
 import { Interactions } from "./Interactions";
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
@@ -168,6 +169,7 @@ export function SettingsView({
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const panelVisible = useContext(PanelVisible);
   const [audioDevices, setAudioDevices] = useState<AudioDevice[]>([]);
   const [loadingAudioDevices, setLoadingAudioDevices] = useState(false);
   const [recVolume, setRecVolume] = useState<number>(s.audio_recording_volume ?? 100);
@@ -200,6 +202,7 @@ export function SettingsView({
   };
 
   useEffect(() => {
+    if (!panelVisible) return;
     let alive = true;
     void loadAudioDevices();
     void setAudioMeterActive(true);
@@ -221,7 +224,7 @@ export function SettingsView({
       void setAudioMeterActive(false);
       unsubs.forEach((u) => u());
     };
-  }, []);
+  }, [panelVisible]);
 
   useEffect(() => {
     if (!draggingOpacityRef.current && pendingCommitRef.current === null) {
@@ -653,6 +656,7 @@ export function SettingsView({
             >
               <option value="keep">{t("保持运行")}</option>
               <option value="pause_per_monitor">{t("按显示器暂停")}</option>
+              <option value="smart">{t("智能暂停（3 分钟后按屏释放）")}</option>
               <option value="pause_all">{t("暂停所有")}</option>
               <option value="stop">{t("停止（释放内存）")}</option>
             </select>

@@ -162,6 +162,7 @@ extern "system" {
     pub fn IsWindow(hWnd: Hwnd) -> i32;
     pub fn IsWindowVisible(hWnd: Hwnd) -> i32;
     pub fn IsZoomed(hWnd: Hwnd) -> i32;
+    pub fn IsIconic(hWnd: Hwnd) -> i32;
     pub fn GetWindowRect(hWnd: Hwnd, lpRect: *mut Rect) -> i32;
     pub fn GetClientRect(hWnd: Hwnd, lpRect: *mut Rect) -> i32;
     pub fn SetWindowPos(
@@ -997,6 +998,47 @@ pub struct ForegroundState {
     pub maximized: bool,
 }
 
+// QUNS_BUSY 也会在桌面和普通窗口前台时出现，不能单独作为全屏证据。
+// 只有锁屏、演示模式和无法定位屏幕的独占 D3D 全屏需要全屏幕回退。
+fn fullscreen_state(
+    monitors: &[(String, i32, i32, i32, i32)],
+    state: u32,
+    foreground: Option<Rect>,
+) -> ForegroundState {
+    let mut out = ForegroundState::default();
+    if !matches!(state, QUNS_NOT_PRESENT | QUNS_PRESENTATION_MODE) {
+        if let Some(r) = foreground {
+            const TOL: i32 = 2;
+            for (key, x, y, w, h) in monitors {
+                if r.left <= x + TOL
+                    && r.top <= y + TOL
+                    && r.right >= x + w - TOL
+                    && r.bottom >= y + h - TOL
+                {
+                    out.fullscreen_monitors.push(key.clone());
+                }
+            }
+        }
+        if !out.fullscreen_monitors.is_empty() {
+            out.fullscreen_reason = Some(match state {
+                QUNS_RUNNING_D3D_FULL_SCREEN => "fullscreen",
+                _ => "fullscreen-window",
+            }.into());
+            return out;
+        }
+    }
+
+    let reason = match state {
+        QUNS_NOT_PRESENT => "locked",
+        QUNS_PRESENTATION_MODE => "presentation",
+        QUNS_RUNNING_D3D_FULL_SCREEN => "fullscreen",
+        _ => return out,
+    };
+    out.fullscreen_reason = Some(reason.into());
+    out.fullscreen_monitors = monitors.iter().map(|m| m.0.clone()).collect();
+    out
+}
+
 /// 前台窗口遮挡检测（支持按显示器精确识别全屏窗口，及普通窗口最大化检测）
 pub fn detect_foreground_state(
     monitors: &[(String, i32, i32, i32, i32)],
@@ -1013,7 +1055,7 @@ pub fn detect_foreground_state(
         let mut fg_rect = Rect::default();
         let mut fg_has_rect = false;
 
-        if fg != 0 && IsWindowVisible(fg) != 0 {
+        if fg != 0 && IsWindowVisible(fg) != 0 && IsIconic(fg) == 0 {
             let mut fg_pid: u32 = 0;
             GetWindowThreadProcessId(fg, &mut fg_pid);
             if fg_pid != std::process::id() {
@@ -1032,58 +1074,12 @@ pub fn detect_foreground_state(
             }
         }
 
-        let covered_by_fg = |r: &Rect| -> Vec<String> {
-            let tol = 2;
-            monitors
-                .iter()
-                .filter(|(_, mx, my, mw, mh)| {
-                    r.left <= *mx + tol
-                        && r.top <= *my + tol
-                        && r.right >= *mx + *mw - tol
-                        && r.bottom >= *my + *mh - tol
-                })
-                .map(|(k, _, _, _, _)| k.clone())
-                .collect()
-        };
-
         if check_fullscreen {
-            let mut state: u32 = 0;
-            if SHQueryUserNotificationState(&mut state) == 0 {
-                match state {
-                    QUNS_NOT_PRESENT => {
-                        out.fullscreen_reason = Some("locked".into());
-                        out.fullscreen_monitors =
-                            monitors.iter().map(|(k, _, _, _, _)| k.clone()).collect();
-                    }
-                    QUNS_PRESENTATION_MODE => {
-                        out.fullscreen_reason = Some("presentation".into());
-                        out.fullscreen_monitors =
-                            monitors.iter().map(|(k, _, _, _, _)| k.clone()).collect();
-                    }
-                    QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN => {
-                        out.fullscreen_reason = Some("fullscreen".into());
-                        let hits = if fg_is_other_app && fg_has_rect {
-                            covered_by_fg(&fg_rect)
-                        } else {
-                            Vec::new()
-                        };
-                        out.fullscreen_monitors = if hits.is_empty() {
-                            monitors.iter().map(|(k, _, _, _, _)| k.clone()).collect()
-                        } else {
-                            hits
-                        };
-                    }
-                    _ => {}
-                }
+            let mut state = 0;
+            if SHQueryUserNotificationState(&mut state) != 0 {
+                state = 0;
             }
-
-            if out.fullscreen_monitors.is_empty() && fg_is_other_app && fg_has_rect {
-                let hits = covered_by_fg(&fg_rect);
-                if !hits.is_empty() {
-                    out.fullscreen_monitors = hits;
-                    out.fullscreen_reason = Some("fullscreen-window".into());
-                }
-            }
+            out = fullscreen_state(monitors, state, fg_has_rect.then_some(fg_rect));
         }
 
         if check_maximized && fg_is_other_app && IsZoomed(fg) != 0 {
@@ -1702,5 +1698,44 @@ pub fn http_get_text(url: &str, user_agent: &str, max_bytes: usize) -> Result<(u
         }
 
         Ok((status as u16, String::from_utf8_lossy(&body).into_owned()))
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_tests {
+    use super::*;
+
+    fn detect(state: u32, rect: Option<Rect>) -> Vec<String> {
+        let screens = [
+            ("main".into(), 0, 0, 2560, 1440),
+            ("side".into(), 2560, -588, 1440, 2560),
+        ];
+        fullscreen_state(&screens, state, rect).fullscreen_monitors
+    }
+
+    #[test]
+    fn busy_desktop_and_window_do_not_pause_wallpapers() {
+        assert!(detect(QUNS_BUSY, None).is_empty());
+        let ordinary = Rect { left: 2579, top: 91, right: 3704, bottom: 900 };
+        assert!(detect(QUNS_BUSY, Some(ordinary)).is_empty());
+        let maximized = Rect { left: -8, top: -8, right: 2568, bottom: 1400 };
+        assert!(detect(QUNS_BUSY, Some(maximized)).is_empty());
+    }
+
+    #[test]
+    fn games_pause_only_the_covered_display() {
+        let main = Rect { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let side = Rect { left: 2560, top: -588, right: 4000, bottom: 1972 };
+        for state in [0, 5, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN] {
+            assert_eq!(detect(state, Some(main)), ["main"]);
+            assert_eq!(detect(state, Some(side)), ["side"]);
+        }
+    }
+
+    #[test]
+    fn preserve_exclusive_game_lock_and_presentation_fallbacks() {
+        for state in [QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE] {
+            assert_eq!(detect(state, None), ["main", "side"]);
+        }
     }
 }

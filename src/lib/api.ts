@@ -331,7 +331,8 @@ export async function listen<T = unknown>(
   handler: (payload: T) => void,
 ): Promise<Unlisten> {
   if (!isTauri) return () => {};
-  const un = await tauriListen<T>(name, (e) => handler(e.payload));
+  // Backend emit_to targets a specific panel or monitor, never another display.
+  const un = await tauriListen<T>(name, (e) => handler(e.payload), { target: getCurrentWindow().label });
   return un;
 }
 

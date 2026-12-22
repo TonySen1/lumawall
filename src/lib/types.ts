@@ -50,7 +50,7 @@ export interface Wallpaper {
 }
 
 export type AntiAliasingMode = "none" | "msaa2" | "msaa4" | "msaa8";
-export type FullscreenAction = "keep" | "pause_per_monitor" | "pause_all" | "stop";
+export type FullscreenAction = "keep" | "pause_per_monitor" | "smart" | "pause_all" | "stop";
 export type AudioReaction = "mute" | "keep" | "pause";
 export type VideoLoadMode = "disk" | "memory";
 export type ThemeMode = "dark" | "light";

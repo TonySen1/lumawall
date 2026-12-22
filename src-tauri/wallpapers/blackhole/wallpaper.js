@@ -652,6 +652,9 @@ registerProcessor('still-scape', StillScape);`;
   function frame() {
     raf = requestAnimationFrame(frame);
     const now = performance.now();
+    // The first WebView can load before its iframe has a viewport. WebView2
+    // may not deliver a resize event when that initial layout completes.
+    if ((canvas.width <= 2 || canvas.height <= 2) && innerWidth > 2 && innerHeight > 2) resize();
     frames++;
     const dt = last ? Math.min(0.1, (now - last) / 1000) : 1 / 60;
     last = now;

@@ -15,7 +15,7 @@ import { KIND_LABEL } from "../lib/types";
 import { findPreset } from "../scene";
 import type { ToastTone } from "./Toasts";
 import { SceneCanvas } from "./SceneCanvas";
-import { WallpaperPreview, KindIcon } from "./WallpaperCard";
+import { PanelVisible, WallpaperPreview, KindIcon } from "./WallpaperCard";
 import {
   IconCheck,
   IconExternal,
@@ -75,6 +75,7 @@ export function DetailPanel({
   onRemoved: () => void;
 }) {
   const { reduced } = useContext(Interactions);
+  const visible = useContext(PanelVisible);
   const [previewPaused, setPreviewPaused] = useState(reduced || state.runtime.paused);
   useEffect(() => {
     if (reduced) setPreviewPaused(true);
@@ -135,6 +136,7 @@ export function DetailPanel({
   );
 
   useEffect(() => {
+    if (!visible) return;
     if (!videoCacheKey || !videoSrc) {
       setVideoRes(null);
       return;
@@ -180,7 +182,7 @@ export function DetailPanel({
       cancelled = true;
       cleanup();
     };
-  }, [videoCacheKey, videoSrc]);
+  }, [videoCacheKey, videoSrc, visible]);
 
   const preset = useMemo(
     () => findPreset(wallpaper.scene?.preset ?? wallpaper.source),
@@ -298,7 +300,7 @@ export function DetailPanel({
         {/* 实时预览 + 主 CTA */}
         <div>
           <div className="relative aspect-[16/9] w-full overflow-hidden rounded-[14px] border border-line bg-[#090912] shadow-[0_12px_32px_-16px_rgba(0,0,0,.6)]">
-            {wallpaper.kind === "scene" && preset ? (
+            {!visible ? null : wallpaper.kind === "scene" && preset ? (
               <SceneCanvas
                 preset={preset.id}
                 params={params}

@@ -144,7 +144,7 @@ pub struct Settings {
     /// 桌面图标不透明度：0..=100
     #[serde(default = "default_icon_opacity")]
     pub desktop_icon_opacity: u8,
-    /// 其他应用程序全屏时（画面行为）：keep | pause_per_monitor | pause_all | stop
+    /// 其他应用程序全屏时（画面行为）：keep | pause_per_monitor | smart | pause_all | stop
     #[serde(default = "default_fullscreen_action")]
     pub fullscreen_action: String,
     /// 其他应用程序全屏时（音频行为）：mute | keep | pause
@@ -177,6 +177,12 @@ pub struct Settings {
     /// 更改系统默认输出设备时自动重新加载壁纸音频
     #[serde(default = "default_audio_reload_on_device_change")]
     pub audio_reload_on_device_change: bool,
+}
+
+impl Settings {
+    pub fn pause_per_display(&self) -> bool {
+        matches!(self.fullscreen_action.as_str(), "pause_per_monitor" | "smart")
+    }
 }
 
 impl Default for Settings {

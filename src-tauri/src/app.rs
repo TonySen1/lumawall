@@ -25,6 +25,9 @@ pub struct RuntimeInfo {
     pub fullscreen_stopped: bool,
     /// 当前被全屏程序覆盖的显示器 key（供按显示器暂停使用）
     pub fullscreen_monitors: Vec<String>,
+    /// Only the continuously covered displays in smart mode.
+    #[serde(skip)]
+    pub released_monitors: Vec<String>,
     /// 其他应用程序正在播放音频
     pub other_audio_active: bool,
     /// 因全屏音频策略或其他程序音频策略触发的临时静音

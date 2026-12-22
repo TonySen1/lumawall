@@ -1,3 +1,5 @@
+import { invoke } from "@tauri-apps/api/core";
+import { PanelVisible } from "./components/WallpaperCard";
 import { displayWallpaper, t, useLanguage } from "./lib/i18n";
 import { Interactions, Shortcuts, useInteractions } from "./components/Interactions";
 import { useMemo, useLayoutEffect, useCallback, useEffect, useRef, useState } from "react";
@@ -25,10 +27,16 @@ import { Toasts, useToasts } from "./components/Toasts";
 import { Spinner } from "./components/ui";
 import { IconFilm } from "./components/icons";
 
+const initialLibrary = { query: "", filter: "all" as Wallpaper["kind"] | "all", favoritesOnly: false, targetMonitor: "__all__" };
+const saved = (window as Window & { __LW_NAV__?: {
+  view: View; selected: string | null; library: typeof initialLibrary; positions: Record<View, number>;
+} }).__LW_NAV__;
+
 export default function App() {
+  const [visible, setVisible] = useState(true);
   const [rawState, setState] = useState<AppState | null>(null);
-  const [view, setView] = useState<View>("library");
-  const [selected, setSelected] = useState<string | null>(null);
+  const [view, setView] = useState<View>(saved?.view ?? "library");
+  const [selected, setSelected] = useState<string | null>(saved?.selected ?? null);
   const { toasts, notify, dismiss } = useToasts();
   const language = useLanguage(notify);
   const state = useMemo(() => rawState && ({
@@ -90,6 +98,7 @@ export default function App() {
       });
     };
 
+    register<boolean>("lw:panel-visible", setVisible);
     register("lw:changed", () => void refresh());
     register<{
       paused: boolean;
@@ -228,9 +237,16 @@ export default function App() {
 
   const interactions = useInteractions();
   const [help, setHelp] = useState(false);
-  const [library, setLibrary] = useState({ query: "", filter: "all" as Wallpaper["kind"] | "all", favoritesOnly: false, targetMonitor: "__all__" });
+  const [library, setLibrary] = useState(saved?.library ?? initialLibrary);
   const main = useRef<HTMLElement>(null);
-  const positions = useRef({ library: 0, displays: 0, settings: 0 });
+  const positions = useRef(saved?.positions ?? { library: 0, displays: 0, settings: 0 });
+  useLayoutEffect(() => {
+    if (visible || !isTauri) return;
+    if (main.current) positions.current[view] = main.current.scrollTop;
+    void invoke("save_panel_navigation", {
+      navigation: { view, selected, library, positions: positions.current },
+    }).catch(() => {});
+  }, [visible, view, selected, library]);
   const focusSearch = useRef(false);
   const navigate = (next: View, search = false) => {
     if (main.current) positions.current[view] = main.current.scrollTop;
@@ -249,7 +265,7 @@ export default function App() {
     main.current.scrollTop = positions.current[view];
     if (focusSearch.current) main.current.querySelector<HTMLInputElement>("[data-search]")?.select();
     focusSearch.current = false;
-  }, [view]);
+  }, [view, !!state]);
 
   useEffect(() => {
     const keydown = (e: KeyboardEvent) => {
@@ -317,6 +333,7 @@ export default function App() {
             }
       }
     >
+      <PanelVisible.Provider value={visible}>
       <Interactions.Provider value={interactions}>
       <TitleBar />
       {help && <Shortcuts close={() => setHelp(false)} />}
@@ -408,6 +425,7 @@ export default function App() {
       )}
 
       </Interactions.Provider>
+      </PanelVisible.Provider>
       <Toasts toasts={toasts} onDismiss={dismiss} />
     </div>
   );
